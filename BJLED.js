@@ -10,6 +10,7 @@
 var LightingMode    = "Canvas";
 var forcedColor     = "0099ff";
 var brightnessScale = "100";
+var outputMode      = "Absolute";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8765;
@@ -17,6 +18,10 @@ const DEFAULT_PORT = 8765;
 // ~5fps at SignalRGB's default 30fps tick. The strip is a single-colour
 // (non-addressable) strip, so faster updates buy nothing.
 let FRAME_SKIP = 6;
+
+// LEDs registered on the strip channel. Absolute output mode divides by
+// this fixed total, so uncovered/black LEDs lower the output proportionally.
+const LED_COUNT = 30;
 
 let frameCounter  = 0;
 let requestPending = false;
@@ -166,6 +171,14 @@ export function ControllableParameters() {
             max:      "100",
             step:     "1",
             default:  "100"
+        },
+        {
+            property: "outputMode",
+            group:    "lighting",
+            label:    "Output Mode",
+            type:     "combobox",
+            values:   ["Absolute", "Normalized"],
+            default:  "Absolute"
         }
     ];
 }
@@ -176,7 +189,7 @@ export function Initialize() {
     device.setName(controller.name);
     // Single-colour strip: register 30 LEDs so it gets a sensible canvas
     // footprint for colour sampling. The hardware only shows one colour.
-    device.addChannel("Strip", 30);
+    device.addChannel("Strip", LED_COUNT);
     device.log("[BJ_LED] Initialised: " + controller.address);
 }
 
@@ -191,6 +204,18 @@ export function Render() {
         [r, g, b] = hexToRgb(forcedColor);
     } else {
         [r, g, b] = averageCanvas();
+    }
+
+    // Absolute (default): output is coverage-proportional — half the
+    // strip covered by full red gives 50% red, not full red.
+    // Normalized: rescale so the strongest channel hits 255 (hue at
+    // full brightness regardless of coverage).
+    if (outputMode === "Normalized") {
+        const peak = Math.max(r, g, b);
+        if (peak > 0) {
+            const boost = 255 / peak;
+            r *= boost; g *= boost; b *= boost;
+        }
     }
 
     // The strip has no brightness command — brightness is baked into RGB.
@@ -248,9 +273,11 @@ function sendPower(on) {
 function averageCanvas() {
     const colors = device.channel("Strip").getColors("Inline"); // [R,G,B, R,G,B, ...]
     if (!colors || colors.length === 0) return [0, 0, 0];
-    const count = colors.length / 3;
+    // Absolute coverage: divide by the full registered LED count, so
+    // black/uncovered LEDs (or any short return) count as zero output.
+    const count = LED_COUNT;
     let rSum = 0, gSum = 0, bSum = 0;
-    for (let i = 0; i < colors.length; i += 3) {
+    for (let i = 0; i + 2 < colors.length; i += 3) {
         rSum += colors[i]; gSum += colors[i + 1]; bSum += colors[i + 2];
     }
     return [Math.round(rSum / count), Math.round(gSum / count), Math.round(bSum / count)];
