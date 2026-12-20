@@ -62,6 +62,7 @@ class BLEManager:
         self.clients = {}  # address -> BleakClient
         self.last_used = {}  # address -> monotonic time
         self.last_color = {}  # address -> (r, g, b)
+        self._color_gen = {}  # address -> latest colour request generation
         self.powered = set()  # addresses already sent power-on on this connection
         self.known = {}  # address -> device dict, persisted across restarts
         self._load_known()
@@ -291,23 +292,38 @@ class BLEManager:
         key = (r, g, b)
         if self.last_color.get(address) == key and address in self.powered:
             return {"deduped": True}
-        if self._kind(address) == "govee":
-            # H6139-confirmed format: 33 05 02 R G B 00 FF AE 54 + pad + XOR
-            packets = [
-                (GOVEE_CHAR_UUID, self._govee_packet(0x01, [0x01])),
-                (
-                    GOVEE_CHAR_UUID,
-                    self._govee_packet(0x05, [0x02, r, g, b, 0x00, 0xFF, 0xAE, 0x54]),
-                ),
-            ]
-        else:
-            packets = [
-                (CHAR_UUID, CMD_ON),
-                (CHAR_UUID, bytes([0x69, 0x96, 0x05, 0x02, r, g, b])),
-            ]
-        await self._send_packets(address, packets)
-        self.powered.add(address)
-        self.last_color[address] = key
+        # Latest-wins: if a newer colour for this strip arrives while we
+        # wait for the BLE lock, this (now stale) request skips its write.
+        gen = self._color_gen.get(address, 0) + 1
+        self._color_gen[address] = gen
+        async with self.lock:
+            if gen != self._color_gen.get(address, 0):
+                return {"superseded": True}
+            idle = time.monotonic() - self.last_used.get(address, 0)
+            if address in self.clients and idle > IDLE_DISCONNECT_SECONDS:
+                await self._drop(address)
+            client = await self._ensure_connected(address)
+            if self._kind(address) == "govee":
+                # H6139-confirmed format: 33 05 02 R G B 00 FF AE 54 + pad + XOR
+                if address not in self.powered:
+                    await client.write_gatt_char(
+                        GOVEE_CHAR_UUID,
+                        self._govee_packet(0x01, [0x01]),
+                        response=False,
+                    )
+                    self.powered.add(address)
+                packet = self._govee_packet(
+                    0x05, [0x02, r, g, b, 0x00, 0xFF, 0xAE, 0x54]
+                )
+                await client.write_gatt_char(GOVEE_CHAR_UUID, packet, response=False)
+            else:
+                if address not in self.powered:
+                    await client.write_gatt_char(CHAR_UUID, CMD_ON, response=False)
+                    self.powered.add(address)
+                packet = bytes([0x69, 0x96, 0x05, 0x02, r, g, b])
+                await client.write_gatt_char(CHAR_UUID, packet, response=False)
+            self.last_used[address] = time.monotonic()
+            self.last_color[address] = key
         return {"deduped": False}
 
     async def disconnect(self, address=None):
@@ -330,7 +346,9 @@ class BLEManager:
         self._submit(self.power(address, on))
 
     def color_sync(self, address, r, g, b):
-        return self._submit(self.color(address, r, g, b))
+        # Short timeout: a hung write on a dead link should free the
+        # caller (SignalRGB) quickly; stale requests are superseded anyway.
+        return self._submit(self.color(address, r, g, b), timeout=5)
 
     def disconnect_sync(self, address=None):
         self._submit(self.disconnect(address))

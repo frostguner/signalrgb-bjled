@@ -11,6 +11,7 @@ var LightingMode    = "Canvas";
 var forcedColor     = "0099ff";
 var brightnessScale = "100";
 var outputMode      = "Absolute";
+var frameSkip       = "2";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8765;
@@ -179,6 +180,16 @@ export function ControllableParameters() {
             type:     "combobox",
             values:   ["Absolute", "Normalized"],
             default:  "Absolute"
+        },
+        {
+            property: "frameSkip",
+            group:    "lighting",
+            label:    "Frame Skip (lower = faster updates)",
+            type:     "number",
+            min:      "1",
+            max:      "6",
+            step:     "1",
+            default:  "2"
         }
     ];
 }
@@ -195,7 +206,8 @@ export function Initialize() {
 
 export function Render() {
     frameCounter++;
-    if (frameCounter < FRAME_SKIP) return;
+    const skip = Math.max(1, parseInt(frameSkip) || FRAME_SKIP);
+    if (frameCounter < skip) return;
     frameCounter = 0;
     if (requestPending) return;
 
