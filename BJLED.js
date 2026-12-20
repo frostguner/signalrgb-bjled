@@ -11,7 +11,7 @@ var LightingMode    = "Canvas";
 var forcedColor     = "0099ff";
 var brightnessScale = "100";
 var outputMode      = "Absolute";
-var frameSkip       = "2";
+var frameSkip       = "1";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8765;
@@ -189,7 +189,7 @@ export function ControllableParameters() {
             min:      "1",
             max:      "6",
             step:     "1",
-            default:  "2"
+            default:  "1"
         }
     ];
 }

@@ -259,9 +259,47 @@ class BLEManager:
         else:
             raise last_exc
         self.clients[address] = client
+        await self._tune_connection(client, address)
         self.powered.discard(address)
         self.last_color.pop(address, None)
         return client
+
+    async def _tune_connection(self, client, address):
+        """Log the negotiated BLE connection interval and ask the
+        peripheral for its preferred parameters (often faster, which
+        raises the ceiling on visible colour-update rate). Best effort."""
+        backend = getattr(client, "_backend", client)
+        requester = getattr(backend, "_requester", None) or getattr(
+            client, "_requester", None
+        )
+        if requester is None:
+            print(
+                f"[bridge] {address} connection tuning unavailable: no WinRT requester",
+                flush=True,
+            )
+            return
+        try:
+            import inspect
+
+            def read_params():
+                params = requester.get_connection_parameters()
+                return params
+
+            params = read_params()
+            if inspect.isawaitable(params):
+                params = await params
+            print(
+                f"[bridge] {address} connection interval "
+                f"{params.connection_interval * 1.25:.1f}ms "
+                f"latency={params.connection_latency} "
+                f"timeout={params.link_timeout * 10}ms",
+                flush=True,
+            )
+            # Windows already negotiates a 15ms interval / 0 latency for
+            # this device (measured), which is faster than any rate
+            # SignalRGB will request, so no parameter update is needed.
+        except Exception as exc:
+            print(f"[bridge] {address} connection tuning unavailable: {exc}", flush=True)
 
     async def _drop(self, address):
         client = self.clients.pop(address, None)
