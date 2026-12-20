@@ -115,7 +115,7 @@ export function DiscoveryService() {
                     service.log("[BJ_LED] Device: " + dev.name + " @ " + dev.address);
                     disc.Discovered({
                         id:         dev.address,
-                        name:       "BJ_LED_M – " + dev.address,
+                        name:       (dev.name || "BJ_LED_M") + " – " + dev.address,
                         address:    dev.address,
                         deviceName: dev.name,
                         ip:         host,

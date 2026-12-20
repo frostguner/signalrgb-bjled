@@ -40,7 +40,15 @@ except Exception as exc:  # bleak not installed yet
 CHAR_UUID = "0000ee01-0000-1000-8000-00805f9b34fb"
 CMD_ON = bytes.fromhex("69 96 02 01 01")
 CMD_OFF = bytes.fromhex("69 96 02 01 00")
+# Govee legacy BLE (e.g. H6139): control characteristic, 20-byte packets
+# 0x33 prefix + action + params, zero-padded, XOR checksum in byte 19.
+GOVEE_CHAR_UUID = "00010203-0405-0607-0809-0a0b0c0d2b11"
 IDLE_DISCONNECT_SECONDS = 120
+# Devices observed in scans before first stored with a kind, by address.
+FALLBACK_KINDS = {
+    "02:24:05:15:CF:B5": "bjled",
+    "A4:C1:38:58:3E:FC": "govee",
+}
 KNOWN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bjled_known.json")
 KNOWN_MAX_AGE = 7 * 24 * 3600  # remember a strip for a week without re-hearing it
 
@@ -62,8 +70,8 @@ class BLEManager:
         self.targets = {
             addr
             for addr, entry in self.known.items()
-            if str(entry.get("name", "")).upper().startswith("BJ_LED")
-        }
+            if str(entry.get("name", "")).upper().startswith(("BJ_LED", "IHOMENT_", "GOVEE_"))
+        } | set(FALLBACK_KINDS)
         self.hold = False
         self._supervisor_started = False
         self.thread = threading.Thread(
@@ -101,6 +109,41 @@ class BLEManager:
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
         return future.result(timeout=timeout)
 
+    def _kind(self, address):
+        entry = self.known.get(address) or self.known.get(address.upper()) or {}
+        if entry.get("kind"):
+            return entry["kind"]
+        name = str(entry.get("name", "")).upper()
+        if name.startswith("BJ_LED"):
+            return "bjled"
+        if name.startswith(("IHOMENT_", "GOVEE_")):
+            return "govee"
+        return FALLBACK_KINDS.get(address.upper(), "bjled")
+
+    @staticmethod
+    def _govee_packet(action, params):
+        buf = bytearray(20)
+        buf[0] = 0x33
+        buf[1] = action
+        buf[2 : 2 + len(params)] = params
+        chk = 0
+        for byte in buf[:19]:
+            chk ^= byte
+        buf[19] = chk
+        return bytes(buf)
+
+    async def _send_packets(self, address, packets):
+        async with self.lock:
+            # These controllers silently stop responding on very long-lived
+            # connections, so reconnect after a long idle gap.
+            idle = time.monotonic() - self.last_used.get(address, 0)
+            if address in self.clients and idle > IDLE_DISCONNECT_SECONDS:
+                await self._drop(address)
+            client = await self._ensure_connected(address)
+            for uuid, data in packets:
+                await client.write_gatt_char(uuid, data, response=False)
+            self.last_used[address] = time.monotonic()
+
     # --- operations (run via _submit, i.e. in the loop thread) ---
 
     async def scan(self, timeout=8.0):
@@ -109,10 +152,12 @@ class BLEManager:
         devices = []
         for dev in found:
             name = dev.name or ""
-            if name.upper().startswith("BJ_LED"):
+            upper = name.upper()
+            if upper.startswith(("BJ_LED", "IHOMENT_", "GOVEE_")):
                 entry = {
                     "name": name,
                     "address": dev.address,
+                    "kind": "bjled" if upper.startswith("BJ_LED") else "govee",
                     "rssi": getattr(dev, "rssi", None),
                     "last_seen": time.time(),
                     "cached": False,
@@ -143,7 +188,9 @@ class BLEManager:
 
         def on_advertisement(device, adv):
             name = adv.local_name or device.name or ""
-            if device.address in self.targets or name.upper().startswith("BJ_LED"):
+            if device.address in self.targets or name.upper().startswith(
+                ("BJ_LED", "IHOMENT_", "GOVEE_")
+            ):
                 self.targets.add(device.address)
                 self.ble_devices[device.address] = device
                 queue.put_nowait(device.address)
@@ -226,46 +273,41 @@ class BLEManager:
             except Exception:
                 pass
 
-    async def write(self, address, data):
-        async with self.lock:
-            # These controllers silently stop responding on very long-lived
-            # connections (documented in the Home Assistant integration),
-            # so reconnect after a long idle gap.
-            idle = time.monotonic() - self.last_used.get(address, 0)
-            if address in self.clients and idle > IDLE_DISCONNECT_SECONDS:
-                await self._drop(address)
-            client = await self._ensure_connected(address)
-            await client.write_gatt_char(CHAR_UUID, data, response=False)
-            self.last_used[address] = time.monotonic()
-
     async def power(self, address, on):
+        if self._kind(address) == "govee":
+            data = self._govee_packet(0x01, [0x01 if on else 0x00])
+            # No ACK on write-without-response: repeat power packets.
+            packets = [(GOVEE_CHAR_UUID, data)] * 3
+        else:
+            packets = [(CHAR_UUID, CMD_ON if on else CMD_OFF)]
+        await self._send_packets(address, packets)
         if on:
-            await self.write(address, CMD_ON)
             self.powered.add(address)
         else:
-            async with self.lock:
-                client = await self._ensure_connected(address)
-                await client.write_gatt_char(CHAR_UUID, CMD_OFF, response=False)
-                self.last_used[address] = time.monotonic()
-                self.powered.discard(address)
-                self.last_color.pop(address, None)
+            self.powered.discard(address)
+            self.last_color.pop(address, None)
 
     async def color(self, address, r, g, b):
         key = (r, g, b)
         if self.last_color.get(address) == key and address in self.powered:
             return {"deduped": True}
-        async with self.lock:
-            idle = time.monotonic() - self.last_used.get(address, 0)
-            if address in self.clients and idle > IDLE_DISCONNECT_SECONDS:
-                await self._drop(address)
-            client = await self._ensure_connected(address)
-            if address not in self.powered:
-                await client.write_gatt_char(CHAR_UUID, CMD_ON, response=False)
-                self.powered.add(address)
-            packet = bytes([0x69, 0x96, 0x05, 0x02, r, g, b])
-            await client.write_gatt_char(CHAR_UUID, packet, response=False)
-            self.last_used[address] = time.monotonic()
-            self.last_color[address] = key
+        if self._kind(address) == "govee":
+            # H6139-confirmed format: 33 05 02 R G B 00 FF AE 54 + pad + XOR
+            packets = [
+                (GOVEE_CHAR_UUID, self._govee_packet(0x01, [0x01])),
+                (
+                    GOVEE_CHAR_UUID,
+                    self._govee_packet(0x05, [0x02, r, g, b, 0x00, 0xFF, 0xAE, 0x54]),
+                ),
+            ]
+        else:
+            packets = [
+                (CHAR_UUID, CMD_ON),
+                (CHAR_UUID, bytes([0x69, 0x96, 0x05, 0x02, r, g, b])),
+            ]
+        await self._send_packets(address, packets)
+        self.powered.add(address)
+        self.last_color[address] = key
         return {"deduped": False}
 
     async def disconnect(self, address=None):
