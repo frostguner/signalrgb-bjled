@@ -53,6 +53,21 @@ def main():
     print("6) final snapshot results:", snap.get("results"))
     assert any(r["id"] == cmd_id and r["ok"] for r in snap["results"])
     assert snap["state"]["color"]["b"] == 255
+
+    for label, command in [
+        ("smooth 30fps", {"action": "smooth", "on": True, "fps": 30}),
+        ("music band", {"action": "music", "on": True, "mode": "Band RGB", "sensitivity": 120}),
+    ]:
+        print(f"7) PC queues {label} command...")
+        queued = call("POST", "/app/command", command)
+        nxt = call("GET", "/app/next-command")
+        print("   next-command:", nxt)
+        assert nxt["command"] and nxt["command"]["id"] == queued["id"]
+        print("   ", call("POST", "/app/command-result", {
+            "id": queued["id"], "ok": True, "error": "",
+            "state": {"connected": True, "power": True},
+        }))
+
     print("PASS: PC -> bridge -> app command channel works end to end (simulated app)")
 
 

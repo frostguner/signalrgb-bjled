@@ -16,6 +16,9 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -34,7 +37,11 @@ import java.net.URL
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 import org.json.JSONArray
 import org.json.JSONObject
@@ -45,6 +52,7 @@ class MainActivity : Activity() {
         // BJ_LED_M write characteristic (service 0000ee00-...)
         private val CHAR_UUID: UUID = UUID.fromString("0000ee01-0000-1000-8000-00805f9b34fb")
         private const val PERMISSION_REQUEST = 42
+        private const val AUDIO_PERMISSION_REQUEST = 43
         private const val SCAN_TIMEOUT_MS = 15_000L
     }
 
@@ -64,6 +72,26 @@ class MainActivity : Activity() {
     private val foundDeviceMap = mutableMapOf<String, BluetoothDevice>()
     @Volatile private var bridgeRunning = false
 
+    // Smoothness test state
+    private var smoothOn = false
+    private var smoothFps = 30
+    private var smoothSent = 0
+    private var smoothDropped = 0
+    private var smoothStartNs = 0L
+    private var smoothNextNs = 0L
+    private var smoothLastStatsMs = 0L
+
+    // Music reactive state
+    @Volatile private var musicOn = false
+    private var musicMode = "Band RGB"
+    private val musicModes = listOf("Band RGB", "Pulse", "Rainbow Beat")
+    @Volatile private var musicBass = 0.0
+    @Volatile private var musicMid = 0.0
+    @Volatile private var musicTreble = 0.0
+    private var musicHue = 0.0
+    private var audioRecord: AudioRecord? = null
+    private var musicThread: Thread? = null
+
     private lateinit var statusText: TextView
     private lateinit var deviceList: LinearLayout
     private lateinit var scanButton: Button
@@ -77,6 +105,12 @@ class MainActivity : Activity() {
     private lateinit var brightnessSeek: SeekBar
     private lateinit var bridgeUrlEdit: EditText
     private lateinit var bridgeStatus: TextView
+    private lateinit var smoothButton: Button
+    private lateinit var smoothStats: TextView
+    private lateinit var musicButton: Button
+    private lateinit var musicModeButton: Button
+    private lateinit var musicStats: TextView
+    private lateinit var sensitivitySeek: SeekBar
 
     private val foundAddresses = mutableSetOf<String>()
 
@@ -87,6 +121,39 @@ class MainActivity : Activity() {
             if (!strobeOn) return
             sendColorRaw(Random.nextInt(256), Random.nextInt(256), Random.nextInt(256))
             handler.postDelayed(this, 120)
+        }
+    }
+
+    private val smoothRunnable = object : Runnable {
+        override fun run() {
+            if (!smoothOn) return
+            val now = System.nanoTime()
+            val elapsedSec = (now - smoothStartNs) / 1e9
+            val hue = (elapsedSec / 6.0) % 1.0
+            val colorInt = Color.HSVToColor(floatArrayOf((hue * 360).toFloat(), 1f, 1f))
+            val r = Color.red(colorInt)
+            val g = Color.green(colorInt)
+            val b = Color.blue(colorInt)
+            sendColorRaw(r, g, b)
+            updatePreview(r, g, b)
+            smoothSent++
+            val intervalNs = (1e9 / smoothFps).toLong()
+            smoothNextNs += intervalNs
+            val delayNs = smoothNextNs - System.nanoTime()
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - smoothLastStatsMs > 500) {
+                smoothLastStatsMs = nowMs
+                val achieved = if (elapsedSec > 0) smoothSent / elapsedSec else 0.0
+                smoothStats.text =
+                    "sent $smoothSent frames, dropped $smoothDropped, achieved ${"%.1f".format(achieved)} fps (target $smoothFps)"
+            }
+            if (delayNs < 0) {
+                smoothDropped++
+                smoothNextNs = System.nanoTime() + intervalNs
+                handler.post(this)
+            } else {
+                handler.postDelayed(this, (delayNs / 1_000_000).coerceAtLeast(1))
+            }
         }
     }
 
@@ -289,6 +356,70 @@ class MainActivity : Activity() {
         }
         root.addView(strobeButton)
 
+        val labLabel = TextView(this).apply {
+            text = "Smoothness + Music Lab"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(16), 0, dp(6))
+        }
+        root.addView(labLabel)
+
+        val fpsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        root.addView(fpsRow)
+        listOf(10, 20, 30, 60).forEach { fps ->
+            val b = Button(this).apply {
+                text = "$fps fps"
+                textSize = 12f
+                setOnClickListener {
+                    smoothFps = fps
+                    setStatus("Smooth test target: $fps fps")
+                }
+            }
+            fpsRow.addView(b, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            })
+        }
+
+        smoothButton = Button(this).apply {
+            text = "Smooth Rainbow: Off"
+            setOnClickListener { toggleSmooth() }
+        }
+        root.addView(smoothButton)
+
+        smoothStats = TextView(this).apply {
+            text = "Smooth test idle. Pick fps, tap Smooth Rainbow, watch the strip gradient."
+            textSize = 13f
+            setTextColor(Color.LTGRAY)
+        }
+        root.addView(smoothStats)
+
+        sensitivitySeek = addSlider(root, "Music Sensitivity %", 100) {
+            // value read live by the music thread via the seek bar itself
+        }
+
+        musicModeButton = Button(this).apply {
+            text = "Music Mode: $musicMode"
+            setOnClickListener {
+                val idx = musicModes.indexOf(musicMode)
+                musicMode = musicModes[(idx + 1) % musicModes.size]
+                text = "Music Mode: $musicMode"
+            }
+        }
+        root.addView(musicModeButton)
+
+        musicButton = Button(this).apply {
+            text = "Mic Music: Off"
+            setOnClickListener { toggleMusic() }
+        }
+        root.addView(musicButton)
+
+        musicStats = TextView(this).apply {
+            text = "Music idle. Tap Mic Music and play music near the phone."
+            textSize = 13f
+            setTextColor(Color.LTGRAY)
+        }
+        root.addView(musicStats)
+
         val bridgeLabel = TextView(this).apply {
             text = "PC Bridge (live control from PC)"
             textSize = 16f
@@ -456,6 +587,12 @@ class MainActivity : Activity() {
             } else {
                 setStatus("Bluetooth permission denied — feature unavailable")
             }
+        } else if (requestCode == AUDIO_PERMISSION_REQUEST) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                startMusicInternal()
+            } else {
+                setStatus("Microphone permission denied — music mode unavailable")
+            }
         }
     }
 
@@ -477,6 +614,8 @@ class MainActivity : Activity() {
 
     private fun disconnect() {
         stopStrobe()
+        stopSmooth()
+        stopMusic()
         try {
             gatt?.disconnect()
             gatt?.close()
@@ -549,6 +688,233 @@ class MainActivity : Activity() {
         if (::strobeButton.isInitialized) strobeButton.text = "Strobe: Off"
     }
 
+    // ----- Smoothness test -----
+
+    private fun updatePreview(r: Int, g: Int, b: Int) {
+        val scale = brightnessSeek.progress / 100f
+        val sr = (r * scale).roundToInt().coerceIn(0, 255)
+        val sg = (g * scale).roundToInt().coerceIn(0, 255)
+        val sb = (b * scale).roundToInt().coerceIn(0, 255)
+        preview.setBackgroundColor(Color.rgb(sr, sg, sb))
+        hexLabel.text = "RGB($r, $g, $b) @ ${brightnessSeek.progress}%  →  sent ($sr, $sg, $sb)"
+    }
+
+    private fun toggleSmooth() {
+        if (smoothOn) stopSmooth() else startSmooth()
+    }
+
+    private fun startSmooth() {
+        if (controlChar == null) {
+            Toast.makeText(this, "Connect to the strip first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        smoothOn = true
+        smoothSent = 0
+        smoothDropped = 0
+        smoothStartNs = System.nanoTime()
+        smoothNextNs = smoothStartNs
+        smoothLastStatsMs = System.currentTimeMillis()
+        smoothButton.text = "Smooth Rainbow: On (tap to stop)"
+        smoothStats.text = "Running… target $smoothFps fps"
+        handler.post(smoothRunnable)
+    }
+
+    private fun stopSmooth() {
+        if (!smoothOn) return
+        smoothOn = false
+        handler.removeCallbacks(smoothRunnable)
+        smoothButton.text = "Smooth Rainbow: Off"
+        val durSec = (System.nanoTime() - smoothStartNs) / 1e9
+        val achieved = if (durSec > 0) smoothSent / durSec else 0.0
+        smoothStats.text =
+            "Done: $smoothSent frames in ${"%.1f".format(durSec)}s = ${"%.1f".format(achieved)} fps achieved (target $smoothFps), dropped $smoothDropped"
+    }
+
+    // ----- Music reactive (phone mic) -----
+
+    private fun toggleMusic() {
+        if (musicOn) stopMusic() else startMusic()
+    }
+
+    private fun startMusic() {
+        if (controlChar == null) {
+            Toast.makeText(this, "Connect to the strip first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), AUDIO_PERMISSION_REQUEST)
+            setStatus("Grant microphone permission, then tap Mic Music again")
+            return
+        }
+        startMusicInternal()
+    }
+
+    private fun startMusicInternal() {
+        if (musicOn) return
+        musicOn = true
+        musicHue = 0.0
+        musicButton.text = "Mic Music: On (tap to stop)"
+        musicStats.text = "Listening… play music near the phone"
+        musicThread = Thread {
+            val sampleRate = 44100
+            val bufSize = 1024
+            val rec = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize * 2
+                )
+            } catch (e: Exception) {
+                null
+            }
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                musicOn = false
+                runOnUiThread {
+                    musicButton.text = "Mic Music: Off"
+                    musicStats.text = "Microphone could not be opened on this phone"
+                }
+                return@Thread
+            }
+            audioRecord = rec
+            rec.startRecording()
+            val samples = ShortArray(bufSize)
+            var frame = 0
+            var smoothBass = 0.0
+            var smoothMid = 0.0
+            var smoothTreble = 0.0
+            while (musicOn) {
+                val read = rec.read(samples, 0, bufSize)
+                if (read <= 0) continue
+                val mags = fftMagnitudes(samples, read)
+                // FFT bin width ~43Hz at 44100/1024: bass 1..6, mid 6..46, treble 47..185
+                fun bandLevel(from: Int, to: Int): Double {
+                    var peak = 0.0
+                    for (i in from..to) {
+                        if (i < mags.size && mags[i] > peak) peak = mags[i]
+                    }
+                    return peak
+                }
+                val sens = sensitivitySeek.progress / 100.0
+                val rawBass = (bandLevel(1, 6) * 8.0 * sens).coerceIn(0.0, 1.0)
+                val rawMid = (bandLevel(6, 46) * 8.0 * sens).coerceIn(0.0, 1.0)
+                val rawTreble = (bandLevel(47, 185) * 8.0 * sens).coerceIn(0.0, 1.0)
+                smoothBass += if (rawBass > smoothBass) (rawBass - smoothBass) * 0.6 else (rawBass - smoothBass) * 0.15
+                smoothMid += if (rawMid > smoothMid) (rawMid - smoothMid) * 0.6 else (rawMid - smoothMid) * 0.15
+                smoothTreble += if (rawTreble > smoothTreble) (rawTreble - smoothTreble) * 0.6 else (rawTreble - smoothTreble) * 0.15
+                musicBass = smoothBass
+                musicMid = smoothMid
+                musicTreble = smoothTreble
+                frame++
+                if (frame % 2 != 0) continue // ~21 sends/sec (each read is ~23ms)
+                val (r, g, b) = when (musicMode) {
+                    "Pulse" -> {
+                        val level = 0.15 + smoothBass * 0.85
+                        Triple(
+                            (redSeek.progress * level).roundToInt(),
+                            (greenSeek.progress * level).roundToInt(),
+                            (blueSeek.progress * level).roundToInt()
+                        )
+                    }
+                    "Rainbow Beat" -> {
+                        musicHue = (musicHue + 0.003 + smoothBass * 0.02) % 1.0
+                        val c = Color.HSVToColor(
+                            floatArrayOf((musicHue * 360).toFloat(), 1f, (0.25 + smoothMid * 0.75).toFloat())
+                        )
+                        Triple(Color.red(c), Color.green(c), Color.blue(c))
+                    }
+                    else -> Triple(
+                        (smoothBass * 255).roundToInt(),
+                        (smoothMid * 255).roundToInt(),
+                        (smoothTreble * 255).roundToInt()
+                    )
+                }
+                sendColorRaw(r, g, b)
+                if (frame % 10 == 0) {
+                    runOnUiThread {
+                        updatePreview(r, g, b)
+                        musicStats.text =
+                            "bass ${"%.2f".format(smoothBass)}  mid ${"%.2f".format(smoothMid)}  treble ${"%.2f".format(smoothTreble)}  mode=$musicMode"
+                    }
+                }
+            }
+            try {
+                rec.stop()
+            } catch (e: Exception) {
+                // already stopped
+            }
+            rec.release()
+            audioRecord = null
+        }.apply {
+            isDaemon = true
+            name = "music-mic"
+        }.also { it.start() }
+    }
+
+    private fun stopMusic() {
+        musicOn = false
+        try {
+            audioRecord?.stop()
+        } catch (e: Exception) {
+            // already stopped
+        }
+        if (::musicButton.isInitialized) musicButton.text = "Mic Music: Off"
+        if (::musicStats.isInitialized) {
+            musicStats.text = "Music off. Bass/mid/treble were ${"%.2f".format(musicBass)}/${"%.2f".format(musicMid)}/${"%.2f".format(musicTreble)}"
+        }
+    }
+
+    private fun fftMagnitudes(samples: ShortArray, count: Int): DoubleArray {
+        val n = 1024
+        val re = DoubleArray(n)
+        val im = DoubleArray(n)
+        for (i in 0 until minOf(count, n)) {
+            val window = 0.5 - 0.5 * cos(2.0 * Math.PI * i / (n - 1))
+            re[i] = samples[i] / 32768.0 * window
+        }
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j or bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+        var len = 2
+        while (len <= n) {
+            val ang = -2.0 * Math.PI / len
+            val wr = cos(ang)
+            val wi = sin(ang)
+            var i = 0
+            while (i < n) {
+                var cwr = 1.0
+                var cwi = 0.0
+                for (k in 0 until len / 2) {
+                    val ur = re[i + k]
+                    val ui = im[i + k]
+                    val vr = re[i + k + len / 2] * cwr - im[i + k + len / 2] * cwi
+                    val vi = re[i + k + len / 2] * cwi + im[i + k + len / 2] * cwr
+                    re[i + k] = ur + vr
+                    im[i + k] = ui + vi
+                    re[i + k + len / 2] = ur - vr
+                    im[i + k + len / 2] = ui - vi
+                    val nwr = cwr * wr - cwi * wi
+                    cwi = cwr * wi + cwi * wr
+                    cwr = nwr
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+        return DoubleArray(n / 2) { sqrt(re[it] * re[it] + im[it] * im[it]) }
+    }
+
     // ---------- PC bridge live control ----------
 
     private fun bridgeBaseUrl(): String {
@@ -600,6 +966,24 @@ class MainActivity : Activity() {
         o.put("brightness", brightnessSeek.progress)
         o.put("strobe", strobeOn)
         o.put("scanning", scanning)
+        o.put(
+            "smooth",
+            JSONObject()
+                .put("on", smoothOn)
+                .put("fps", smoothFps)
+                .put("sent", smoothSent)
+                .put("dropped", smoothDropped)
+        )
+        o.put(
+            "music",
+            JSONObject()
+                .put("on", musicOn)
+                .put("mode", musicMode)
+                .put("sensitivity", sensitivitySeek.progress)
+                .put("bass", Math.round(musicBass * 100.0) / 100.0)
+                .put("mid", Math.round(musicMid * 100.0) / 100.0)
+                .put("treble", Math.round(musicTreble * 100.0) / 100.0)
+        )
         val devs = JSONArray()
         synchronized(foundDevices) {
             for ((name, addr) in foundDevices) {
@@ -680,6 +1064,36 @@ class MainActivity : Activity() {
                         if (on && !strobeOn) toggleStrobe()
                         if (!on && strobeOn) stopStrobe()
                         if (on && controlChar == null) err = "not connected"
+                    }
+                    "smooth" -> {
+                        smoothFps = cmd.optInt("fps", 30).coerceIn(1, 60)
+                        val on = cmd.optBoolean("on", true)
+                        if (on && !smoothOn) startSmooth()
+                        if (!on && smoothOn) stopSmooth()
+                        if (on && controlChar == null) err = "not connected"
+                    }
+                    "music" -> {
+                        val mode = cmd.optString("mode", "")
+                        if (mode in musicModes) {
+                            musicMode = mode
+                            musicModeButton.text = "Music Mode: $musicMode"
+                        }
+                        if (cmd.has("sensitivity")) {
+                            sensitivitySeek.progress = cmd.optInt("sensitivity", 100)
+                        }
+                        val on = cmd.optBoolean("on", true)
+                        if (on && !musicOn) {
+                            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                                requestPermissions(
+                                    arrayOf(Manifest.permission.RECORD_AUDIO),
+                                    AUDIO_PERMISSION_REQUEST
+                                )
+                                err = "microphone permission requested - approve it, then resend music on"
+                            } else {
+                                startMusicInternal()
+                            }
+                        }
+                        if (!on && musicOn) stopMusic()
                     }
                     else -> err = "unknown action: $action"
                 }

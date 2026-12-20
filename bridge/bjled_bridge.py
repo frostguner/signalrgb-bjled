@@ -522,6 +522,9 @@ DASHBOARD_HTML = """<!doctype html>
     <button id="appPowerOn" style="background:#2f6f4e;">App: Power ON</button>
     <button id="appPowerOff" style="background:#7a2e2e;">App: Power OFF</button>
     <button id="appBlue" style="background:#1a56db;">App: Blue</button>
+    <button id="appSmooth" style="background:#5f35c9;">App: Smooth 30fps</button>
+    <button id="appMusic" style="background:#8a5a00;">App: Music On</button>
+    <button id="appStopFx" style="background:#3c4043;">App: Stop FX</button>
   </div>
   <div id="log"></div>
 </main>
@@ -561,7 +564,10 @@ async function poll(){
     if(paOn && pa.state){
       const s = pa.state;
       const cn = s.connected ? ("strip " + (s.name || s.address || "") ) : "strip not connected";
-      $("appStatus").textContent = "app online (" + (pa.age_s ?? "?") + "s ago) - " + cn;
+      let extra = "";
+      if(s.smooth) extra += " smooth=" + (s.smooth.on ? ("on@" + s.smooth.fps + "fps") : "off");
+      if(s.music) extra += " music=" + (s.music.on ? ("on(" + s.music.mode + ")") : "off");
+      $("appStatus").textContent = "app online (" + (pa.age_s ?? "?") + "s ago) - " + cn + extra;
     } else {
       $("appStatus").textContent = "phone app not seen yet - open BJ LED Control on the phone (same Wi-Fi)";
     }
@@ -585,6 +591,9 @@ $("appScan").onclick=()=>appCommand({action:"scan"});
 $("appPowerOn").onclick=()=>appCommand({action:"power",on:true});
 $("appPowerOff").onclick=()=>appCommand({action:"power",on:false});
 $("appBlue").onclick=()=>appCommand({action:"color",r:0,g:0,b:255});
+$("appSmooth").onclick=()=>appCommand({action:"smooth",on:true,fps:30});
+$("appMusic").onclick=()=>appCommand({action:"music",on:true,mode:"Band RGB"});
+$("appStopFx").onclick=()=>{ appCommand({action:"smooth",on:false}); appCommand({action:"music",on:false}); appCommand({action:"strobe",on:false}); };
 setInterval(poll,500); poll();
 </script>
 </body>
