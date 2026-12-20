@@ -515,7 +515,7 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="row"><input type="color" id="picker" value="#ff0000">
     <button id="send" style="flex:1;background:#3c4043;border:0;border-radius:8px;padding:12px 0;color:#fff;font-weight:700;cursor:pointer;">Send picked colour</button></div>
   <div class="grid" id="presets"></div>
-  <div class="wide"><button id="on">Power ON</button><button id="off" class="off">Power OFF</button></div>
+  <div class="wide"><button id="on">Power ON</button><button id="off" class="off">Power OFF</button><button id="nightlight" style="background:#1a56db;">Nightlight Blue 1%</button></div>
   <h2 style="font-size:16px;margin:22px 0 4px;">Phone App — Live Control (via app)</h2>
   <div class="row"><div class="dot" id="appDot"></div><div id="appStatus">phone app not seen yet</div></div>
   <div class="grid" style="grid-template-columns:repeat(2,1fr);">
@@ -587,6 +587,7 @@ $("send").onclick=()=>{
 };
 $("on").onclick=()=>post("/power",{address:$("addr").value.trim(),on:true});
 $("off").onclick=()=>post("/power",{address:$("addr").value.trim(),on:false});
+$("nightlight").onclick=()=>post("/nightlight",{address:$("addr").value.trim(),on:true});
 function appCommand(body){ post("/app/command", body); }
 $("appScan").onclick=()=>appCommand({action:"scan"});
 $("appPowerOn").onclick=()=>appCommand({action:"power",on:true});
@@ -828,6 +829,16 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/disconnect":
                 MANAGER.disconnect_sync(body.get("address"))
                 self._send_json(200, {"ok": True})
+            elif path == "/nightlight":
+                if bool(body.get("on", True)):
+                    # Blue at ~1%: raw channel values are absolute (3/255)
+                    result = MANAGER.color_sync(body["address"], 0, 0, 3)
+                    self._send_json(
+                        200, {"ok": True, "nightlight": True, "rgb": [0, 0, 3], **result}
+                    )
+                else:
+                    MANAGER.power_sync(body["address"], False)
+                    self._send_json(200, {"ok": True, "nightlight": False})
             else:
                 self._send_json(404, {"error": f"unknown path: {path}"})
         except KeyError as exc:

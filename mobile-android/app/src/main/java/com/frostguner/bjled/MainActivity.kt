@@ -20,7 +20,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -98,6 +101,12 @@ class MainActivity : Activity() {
     private var powerOn = false
     private var strobeOn = false
     private var lastSendMs = 0L
+    private var nightlightOn = false
+    private var applyingNightlight = false
+    private var nightlightPrevR = 255
+    private var nightlightPrevG = 0
+    private var nightlightPrevB = 0
+    private var nightlightPrevBrightness = 100
     private var connectedDeviceName: String? = null
     private val foundDevices = mutableListOf<Pair<String, String>>()
     private val foundDeviceMap = mutableMapOf<String, BluetoothDevice>()
@@ -143,6 +152,7 @@ class MainActivity : Activity() {
     private lateinit var musicStats: TextView
     private lateinit var sensitivitySeek: SeekBar
     private lateinit var updateButton: Button
+    private lateinit var nightlightButton: Button
     private var autoPromptedForVersion = 0L
 
     private val foundAddresses = mutableSetOf<String>()
@@ -261,7 +271,12 @@ class MainActivity : Activity() {
             runOnUiThread {
                 setStatus("Connected to ${g.device.name ?: g.device.address} — ready")
                 sendPower(true)
-                sendColorRaw(redSeek.progress, greenSeek.progress, blueSeek.progress)
+                if (getSharedPreferences("bjled", MODE_PRIVATE).getBoolean("nightlight", false)) {
+                    nightlightOn = false
+                    setNightlight(true)
+                } else {
+                    sendColorRaw(redSeek.progress, greenSeek.progress, blueSeek.progress)
+                }
             }
         }
     }
@@ -291,6 +306,15 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
+    private fun roundedBg(colorInt: Int, radiusDp: Int = 12, strokeColor: Int? = null): GradientDrawable {
+        val d = GradientDrawable()
+        d.shape = GradientDrawable.RECTANGLE
+        d.cornerRadius = dp(radiusDp).toFloat()
+        d.setColor(colorInt)
+        if (strokeColor != null) d.setStroke(dp(1), strokeColor)
+        return d
+    }
+
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -299,7 +323,8 @@ class MainActivity : Activity() {
 
         val title = TextView(this).apply {
             text = "BJ LED Control"
-            textSize = 24f
+            textSize = 26f
+            setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(Color.WHITE)
         }
         root.addView(title)
@@ -308,12 +333,16 @@ class MainActivity : Activity() {
             text = "Not connected — scan for your strip"
             textSize = 15f
             setTextColor(Color.LTGRAY)
-            setPadding(0, dp(8), 0, dp(12))
+            background = roundedBg(Color.rgb(35, 39, 51), 12)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         root.addView(statusText)
 
         scanButton = Button(this).apply {
             text = "Scan for BJ_LED_M"
+            background = roundedBg(Color.rgb(37, 99, 235), 12)
+            setTextColor(Color.WHITE)
+            minHeight = dp(52)
             setOnClickListener { if (scanning) stopScan() else startScan() }
         }
         root.addView(scanButton)
@@ -323,12 +352,17 @@ class MainActivity : Activity() {
 
         powerButton = Button(this).apply {
             text = "Power"
+            background = roundedBg(Color.rgb(22, 101, 52), 12)
+            setTextColor(Color.WHITE)
+            minHeight = dp(52)
             setOnClickListener { sendPower(!powerOn) }
         }
         root.addView(powerButton)
         updatePowerButton()
 
-        preview = View(this).apply { setBackgroundColor(Color.BLACK) }
+        preview = View(this).apply {
+            background = roundedBg(Color.BLACK, 16, Color.rgb(46, 52, 68))
+        }
         root.addView(preview, LinearLayout.LayoutParams(-1, dp(64)).apply { topMargin = dp(12) })
 
         hexLabel = TextView(this).apply {
@@ -346,7 +380,8 @@ class MainActivity : Activity() {
 
         val presetsLabel = TextView(this).apply {
             text = "Presets"
-            textSize = 16f
+            textSize = 17f
+            setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(Color.WHITE)
             setPadding(0, dp(12), 0, dp(6))
         }
@@ -367,7 +402,7 @@ class MainActivity : Activity() {
             }
             val btn = Button(this).apply {
                 text = name
-                setBackgroundColor(color)
+                background = roundedBg(color, 10)
                 setTextColor(if (name == "White" || name == "Yellow" || name == "Warm") Color.BLACK else Color.WHITE)
                 textSize = 12f
                 setOnClickListener {
@@ -384,14 +419,29 @@ class MainActivity : Activity() {
 
         strobeButton = Button(this).apply {
             text = "Strobe: Off"
+            background = roundedBg(Color.rgb(124, 58, 237), 12)
+            setTextColor(Color.WHITE)
+            minHeight = dp(52)
             setOnClickListener { toggleStrobe() }
             setPadding(0, dp(8), 0, 0)
         }
         root.addView(strobeButton)
 
+        nightlightButton = Button(this).apply {
+            text = "Nightlight: Off (blue, 1%)"
+            background = roundedBg(Color.rgb(29, 78, 216), 12)
+            setTextColor(Color.WHITE)
+            minHeight = dp(52)
+            setOnClickListener { setNightlight(!nightlightOn) }
+        }
+        root.addView(nightlightButton)
+        nightlightOn = getSharedPreferences("bjled", MODE_PRIVATE).getBoolean("nightlight", false)
+        updateNightlightButton()
+
         val labLabel = TextView(this).apply {
             text = "Smoothness + Music Lab"
-            textSize = 16f
+            textSize = 17f
+            setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(Color.WHITE)
             setPadding(0, dp(16), 0, dp(6))
         }
@@ -415,6 +465,9 @@ class MainActivity : Activity() {
 
         smoothButton = Button(this).apply {
             text = "Smooth Rainbow: Off"
+            background = roundedBg(Color.rgb(109, 40, 217), 12)
+            setTextColor(Color.WHITE)
+            minHeight = dp(52)
             setOnClickListener { toggleSmooth() }
         }
         root.addView(smoothButton)
@@ -432,6 +485,9 @@ class MainActivity : Activity() {
 
         musicModeButton = Button(this).apply {
             text = "Music Mode: $musicMode"
+            background = roundedBg(Color.rgb(51, 65, 85), 12)
+            setTextColor(Color.WHITE)
+            minHeight = dp(48)
             setOnClickListener {
                 val idx = musicModes.indexOf(musicMode)
                 musicMode = musicModes[(idx + 1) % musicModes.size]
@@ -442,6 +498,9 @@ class MainActivity : Activity() {
 
         musicButton = Button(this).apply {
             text = "Mic Music: Off"
+            background = roundedBg(Color.rgb(180, 83, 9), 12)
+            setTextColor(Color.WHITE)
+            minHeight = dp(52)
             setOnClickListener { toggleMusic() }
         }
         root.addView(musicButton)
@@ -455,7 +514,8 @@ class MainActivity : Activity() {
 
         val bridgeLabel = TextView(this).apply {
             text = "PC Bridge (live control from PC)"
-            textSize = 16f
+            textSize = 17f
+            setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(Color.WHITE)
             setPadding(0, dp(16), 0, dp(6))
         }
@@ -473,6 +533,9 @@ class MainActivity : Activity() {
 
         val saveBridge = Button(this).apply {
             text = "Save Bridge URL"
+            background = roundedBg(Color.rgb(55, 65, 81), 12)
+            setTextColor(Color.WHITE)
+            minHeight = dp(48)
             setOnClickListener {
                 getSharedPreferences("bjled", MODE_PRIVATE).edit()
                     .putString("bridge_url", bridgeUrlEdit.text.toString().trim())
@@ -492,6 +555,9 @@ class MainActivity : Activity() {
 
         updateButton = Button(this).apply {
             text = "Check for app update"
+            background = roundedBg(Color.rgb(15, 118, 110), 12)
+            setTextColor(Color.WHITE)
+            minHeight = dp(48)
             setOnClickListener { Thread { checkForUpdate(manual = true) }.start() }
         }
         root.addView(updateButton)
@@ -508,7 +574,10 @@ class MainActivity : Activity() {
 
         val scroll = ScrollView(this)
         scroll.addView(root)
-        scroll.setBackgroundColor(Color.rgb(24, 24, 28))
+        scroll.background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Color.rgb(20, 24, 36), Color.rgb(10, 12, 18))
+        )
         setContentView(scroll)
     }
 
@@ -527,6 +596,15 @@ class MainActivity : Activity() {
         val seek = SeekBar(this).apply {
             max = if (label == "Brightness %") 100 else 255
             progress = initial
+            val accent = when (label) {
+                "Red" -> Color.rgb(248, 113, 113)
+                "Green" -> Color.rgb(74, 222, 128)
+                "Blue" -> Color.rgb(96, 165, 250)
+                "Brightness %" -> Color.rgb(250, 204, 21)
+                else -> Color.rgb(192, 132, 252)
+            }
+            progressTintList = ColorStateList.valueOf(accent)
+            thumbTintList = ColorStateList.valueOf(accent)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, value: Int, fromUser: Boolean) {
                     labelView.text = "$label: $value"
@@ -549,6 +627,12 @@ class MainActivity : Activity() {
     }
 
     private fun updatePreviewAndSend(force: Boolean = false) {
+        if (nightlightOn && !applyingNightlight) {
+            // Manual/preset/remote colour change overrides nightlight.
+            nightlightOn = false
+            persistNightlight()
+            updateNightlightButton()
+        }
         val r = redSeek.progress
         val g = greenSeek.progress
         val b = blueSeek.progress
@@ -556,7 +640,7 @@ class MainActivity : Activity() {
         val sr = (r * scale).roundToInt()
         val sg = (g * scale).roundToInt()
         val sb = (b * scale).roundToInt()
-        preview.setBackgroundColor(Color.rgb(sr, sg, sb))
+        preview.background = roundedBg(Color.rgb(sr, sg, sb), 16, Color.rgb(46, 52, 68))
         hexLabel.text = "RGB($r, $g, $b) @ ${brightnessSeek.progress}%  →  sent ($sr, $sg, $sb)"
         if (!force) {
             val now = System.currentTimeMillis()
@@ -734,8 +818,55 @@ class MainActivity : Activity() {
         val sr = (r * scale).roundToInt().coerceIn(0, 255)
         val sg = (g * scale).roundToInt().coerceIn(0, 255)
         val sb = (b * scale).roundToInt().coerceIn(0, 255)
-        preview.setBackgroundColor(Color.rgb(sr, sg, sb))
+        preview.background = roundedBg(Color.rgb(sr, sg, sb), 16, Color.rgb(46, 52, 68))
         hexLabel.text = "RGB($r, $g, $b) @ ${brightnessSeek.progress}%  →  sent ($sr, $sg, $sb)"
+    }
+
+    private fun persistNightlight() {
+        getSharedPreferences("bjled", MODE_PRIVATE).edit()
+            .putBoolean("nightlight", nightlightOn).apply()
+    }
+
+    private fun updateNightlightButton() {
+        if (::nightlightButton.isInitialized) {
+            nightlightButton.text = if (nightlightOn) {
+                "Nightlight: On (blue 1%) — tap to restore"
+            } else {
+                "Nightlight: Off (blue, 1%)"
+            }
+        }
+    }
+
+    private fun setNightlight(on: Boolean) {
+        applyingNightlight = true
+        try {
+            if (on) {
+                if (!nightlightOn) {
+                    nightlightPrevR = redSeek.progress
+                    nightlightPrevG = greenSeek.progress
+                    nightlightPrevB = blueSeek.progress
+                    nightlightPrevBrightness = brightnessSeek.progress
+                }
+                nightlightOn = true
+                redSeek.progress = 0
+                greenSeek.progress = 0
+                blueSeek.progress = 255
+                brightnessSeek.progress = 1
+                if (controlChar != null && !powerOn) sendPower(true)
+                updatePreviewAndSend(force = true)
+            } else {
+                nightlightOn = false
+                redSeek.progress = nightlightPrevR
+                greenSeek.progress = nightlightPrevG
+                blueSeek.progress = nightlightPrevB
+                brightnessSeek.progress = nightlightPrevBrightness
+                updatePreviewAndSend(force = true)
+            }
+        } finally {
+            applyingNightlight = false
+        }
+        persistNightlight()
+        updateNightlightButton()
     }
 
     private fun toggleSmooth() {
@@ -1003,6 +1134,7 @@ class MainActivity : Activity() {
                 .put("b", blueSeek.progress)
         )
         o.put("brightness", brightnessSeek.progress)
+        o.put("nightlight", nightlightOn)
         o.put("strobe", strobeOn)
         o.put("scanning", scanning)
         o.put(
@@ -1113,6 +1245,11 @@ class MainActivity : Activity() {
                         val on = cmd.optBoolean("on", true)
                         if (on && !strobeOn) toggleStrobe()
                         if (!on && strobeOn) stopStrobe()
+                        if (on && controlChar == null) err = "not connected"
+                    }
+                    "nightlight" -> {
+                        val on = cmd.optBoolean("on", true)
+                        setNightlight(on)
                         if (on && controlChar == null) err = "not connected"
                     }
                     "smooth" -> {
