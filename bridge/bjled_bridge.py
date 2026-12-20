@@ -585,9 +585,36 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _send_apk(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates = [
+            os.path.join(os.path.dirname(here), "BJLED-Control.apk"),
+            os.path.join(os.path.expanduser("~"), "Downloads", "BJLED-Control.apk"),
+            os.path.join(
+                os.path.dirname(here),
+                "mobile-android", "app", "build", "outputs", "apk", "debug", "app-debug.apk",
+            ),
+        ]
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                with open(candidate, "rb") as fh:
+                    data = fh.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.android.package-archive")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header(
+                    "Content-Disposition", 'attachment; filename="BJLED-Control.apk"'
+                )
+                self.end_headers()
+                self.wfile.write(data)
+                return
+        self._send_json(404, {"error": "BJLED-Control.apk not found on PC"})
+
     def do_GET(self):
         path = urlparse(self.path).path
-        if path in ("/", "/dashboard", "/dashboard.html"):
+        if path in ("/app.apk", "/BJLED-Control.apk"):
+            self._send_apk()
+        elif path in ("/", "/dashboard", "/dashboard.html"):
             self._send_html(DASHBOARD_HTML)
         elif path == "/health":
             self._send_json(
