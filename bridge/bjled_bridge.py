@@ -133,6 +133,14 @@ class BLEManager:
         buf[19] = chk
         return bytes(buf)
 
+    @staticmethod
+    async def _write_char(client, uuid, data):
+        # A write to a dead-but-not-yet-dropped link can hang indefinitely;
+        # bound it so the caller can drop the stale client and retry fresh.
+        await asyncio.wait_for(
+            client.write_gatt_char(uuid, data, response=False), timeout=3
+        )
+
     async def _send_packets(self, address, packets):
         async with self.lock:
             # These controllers silently stop responding on very long-lived
@@ -141,8 +149,12 @@ class BLEManager:
             if address in self.clients and idle > IDLE_DISCONNECT_SECONDS:
                 await self._drop(address)
             client = await self._ensure_connected(address)
-            for uuid, data in packets:
-                await client.write_gatt_char(uuid, data, response=False)
+            try:
+                for uuid, data in packets:
+                    await self._write_char(client, uuid, data)
+            except Exception:
+                await self._drop(address)
+                raise
             self.last_used[address] = time.monotonic()
 
     # --- operations (run via _submit, i.e. in the loop thread) ---
@@ -308,7 +320,7 @@ class BLEManager:
         self.last_used.pop(address, None)
         if client is not None and client.is_connected:
             try:
-                await client.disconnect()
+                await asyncio.wait_for(client.disconnect(), timeout=3)
             except Exception:
                 pass
 
@@ -341,25 +353,29 @@ class BLEManager:
             if address in self.clients and idle > IDLE_DISCONNECT_SECONDS:
                 await self._drop(address)
             client = await self._ensure_connected(address)
-            if self._kind(address) == "govee":
-                # H6139-confirmed format: 33 05 02 R G B 00 FF AE 54 + pad + XOR
-                if address not in self.powered:
-                    await client.write_gatt_char(
-                        GOVEE_CHAR_UUID,
-                        self._govee_packet(0x01, [0x01]),
-                        response=False,
+            try:
+                if self._kind(address) == "govee":
+                    # H6139-confirmed format: 33 05 02 R G B 00 FF AE 54 + pad + XOR
+                    if address not in self.powered:
+                        await self._write_char(
+                            client,
+                            GOVEE_CHAR_UUID,
+                            self._govee_packet(0x01, [0x01]),
+                        )
+                        self.powered.add(address)
+                    packet = self._govee_packet(
+                        0x05, [0x02, r, g, b, 0x00, 0xFF, 0xAE, 0x54]
                     )
-                    self.powered.add(address)
-                packet = self._govee_packet(
-                    0x05, [0x02, r, g, b, 0x00, 0xFF, 0xAE, 0x54]
-                )
-                await client.write_gatt_char(GOVEE_CHAR_UUID, packet, response=False)
-            else:
-                if address not in self.powered:
-                    await client.write_gatt_char(CHAR_UUID, CMD_ON, response=False)
-                    self.powered.add(address)
-                packet = bytes([0x69, 0x96, 0x05, 0x02, r, g, b])
-                await client.write_gatt_char(CHAR_UUID, packet, response=False)
+                    await self._write_char(client, GOVEE_CHAR_UUID, packet)
+                else:
+                    if address not in self.powered:
+                        await self._write_char(client, CHAR_UUID, CMD_ON)
+                        self.powered.add(address)
+                    packet = bytes([0x69, 0x96, 0x05, 0x02, r, g, b])
+                    await self._write_char(client, CHAR_UUID, packet)
+            except Exception:
+                await self._drop(address)
+                raise
             self.last_used[address] = time.monotonic()
             self.last_color[address] = key
         return {"deduped": False}
