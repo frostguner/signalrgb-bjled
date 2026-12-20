@@ -2,6 +2,7 @@ package com.frostguner.bjled
 
 import android.Manifest
 import android.app.Activity
+import android.app.PendingIntent
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
@@ -14,15 +15,21 @@ import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -32,8 +39,10 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -45,6 +54,28 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 import org.json.JSONArray
 import org.json.JSONObject
+
+class InstallReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION")
+                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                confirm?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (confirm != null) context.startActivity(confirm)
+            }
+            PackageInstaller.STATUS_SUCCESS ->
+                Toast.makeText(context, "BJ LED Control updated", Toast.LENGTH_LONG).show()
+            else ->
+                Toast.makeText(
+                    context,
+                    "Update failed: ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}",
+                    Toast.LENGTH_LONG
+                ).show()
+        }
+    }
+}
 
 class MainActivity : Activity() {
 
@@ -111,6 +142,8 @@ class MainActivity : Activity() {
     private lateinit var musicModeButton: Button
     private lateinit var musicStats: TextView
     private lateinit var sensitivitySeek: SeekBar
+    private lateinit var updateButton: Button
+    private var autoPromptedForVersion = 0L
 
     private val foundAddresses = mutableSetOf<String>()
 
@@ -456,6 +489,12 @@ class MainActivity : Activity() {
             setPadding(0, dp(6), 0, 0)
         }
         root.addView(bridgeStatus)
+
+        updateButton = Button(this).apply {
+            text = "Check for app update"
+            setOnClickListener { Thread { checkForUpdate(manual = true) }.start() }
+        }
+        root.addView(updateButton)
 
         val hint = TextView(this).apply {
             text = "Phone must be within Bluetooth range of the strip. Keep this app in the foreground while using strobe."
@@ -991,7 +1030,15 @@ class MainActivity : Activity() {
             }
         }
         o.put("devices", devs)
-        o.put("appVersion", "1.1")
+        o.put(
+            "appVersion",
+            try {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+            } catch (e: Exception) {
+                "?"
+            }
+        )
+        o.put("appVersionCode", myVersionCode())
         return o
     }
 
@@ -999,7 +1046,9 @@ class MainActivity : Activity() {
         if (bridgeRunning) return
         bridgeRunning = true
         Thread {
+            var pollCount = 0
             while (bridgeRunning) {
+                pollCount++
                 val base = bridgeBaseUrl()
                 val stateResp = httpJson("POST", "$base/app/state", currentStateJson())
                 if (stateResp == null) {
@@ -1013,6 +1062,7 @@ class MainActivity : Activity() {
                     val cmd = resp?.optJSONObject("command")
                     if (cmd != null) executeCommand(cmd)
                 }
+                if (pollCount % 30 == 0) checkForUpdate(manual = false)
                 try {
                     Thread.sleep(1000)
                 } catch (e: InterruptedException) {
@@ -1113,6 +1163,115 @@ class MainActivity : Activity() {
         httpJson("POST", "${bridgeBaseUrl()}/app/command-result", result)
         runOnUiThread {
             bridgeStatus.text = "Last PC command: $action -> ${if (ok) "ok" else err}"
+        }
+    }
+
+    // ---------- In-app updater (from PC bridge) ----------
+
+    private fun myVersionCode(): Long = try {
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+    } catch (e: Exception) {
+        1L
+    }
+
+    private fun checkForUpdate(manual: Boolean) {
+        val base = bridgeBaseUrl()
+        val info = httpJson("GET", "$base/app/version", null)
+        if (info == null) {
+            if (manual) {
+                runOnUiThread { bridgeStatus.text = "Update check failed: bridge unreachable ($base)" }
+            }
+            return
+        }
+        val vc = info.optLong("versionCode", 0)
+        val cur = myVersionCode()
+        if (vc <= cur) {
+            if (manual) {
+                runOnUiThread {
+                    bridgeStatus.text = "App is up to date (build $cur)"
+                    updateButton.text = "Check for app update"
+                }
+            }
+            return
+        }
+        if (!manual && autoPromptedForVersion == vc) return
+        autoPromptedForVersion = vc
+        runOnUiThread {
+            bridgeStatus.text = "Update available (build $vc) — downloading from bridge…"
+            updateButton.text = "Downloading update build $vc…"
+        }
+        downloadAndInstall(base, info)
+    }
+
+    private fun downloadAndInstall(base: String, info: JSONObject) {
+        try {
+            val expectedSha = info.optString("sha256", "")
+            val expectedSize = info.optLong("size", 0)
+            var conn: HttpURLConnection? = null
+            val bytes: ByteArray = try {
+                conn = (URL("$base/app.apk").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 30000
+                }
+                conn.inputStream.use { it.readBytes() }
+            } finally {
+                conn?.disconnect()
+            }
+            if (expectedSize > 0 && bytes.size.toLong() != expectedSize) {
+                throw Exception("download size mismatch ${bytes.size} vs $expectedSize")
+            }
+            if (expectedSha.isNotEmpty()) {
+                val actual = MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+                if (!actual.equals(expectedSha, ignoreCase = true)) {
+                    throw Exception("sha256 mismatch — refusing to install")
+                }
+            }
+            val outFile = File(cacheDir, "update.apk")
+            outFile.writeBytes(bytes)
+
+            if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                runOnUiThread {
+                    bridgeStatus.text =
+                        "Update downloaded — allow installs for this app, then tap Update again"
+                    updateButton.text = "Allow installs, then tap to update"
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                }
+                return
+            }
+            installWithPackageInstaller(outFile)
+        } catch (e: Exception) {
+            runOnUiThread { bridgeStatus.text = "Update failed: ${e.message}" }
+        }
+    }
+
+    private fun installWithPackageInstaller(apk: File) {
+        val installer = packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(packageName)
+        val sessionId = installer.createSession(params)
+        val session = installer.openSession(sessionId)
+        try {
+            session.openWrite("update.apk", 0, apk.length()).use { out ->
+                apk.inputStream().use { input -> input.copyTo(out) }
+            }
+            val callbackIntent = Intent(this, InstallReceiver::class.java)
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+            val pi = PendingIntent.getBroadcast(this, 0, callbackIntent, flags)
+            session.commit(pi.intentSender)
+            runOnUiThread {
+                bridgeStatus.text = "Installer launched — tap Update in the system prompt"
+                updateButton.text = "Installing… check the system prompt"
+            }
+        } finally {
+            session.close()
         }
     }
 }

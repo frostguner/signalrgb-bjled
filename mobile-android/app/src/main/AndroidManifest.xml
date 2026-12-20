@@ -25,6 +25,9 @@
     <application
         android:label="BJ LED Control"
         android:theme="@android:style/Theme.Material.NoActionBar">
+        <receiver
+            android:name=".InstallReceiver"
+            android:exported="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

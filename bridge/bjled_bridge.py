@@ -21,6 +21,7 @@ Endpoints (JSON, http://127.0.0.1:8765):
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import threading
@@ -645,7 +646,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _send_apk(self):
+    def _find_apk(self):
         here = os.path.dirname(os.path.abspath(__file__))
         candidates = [
             os.path.join(os.path.dirname(here), "BJLED-Control.apk"),
@@ -657,6 +658,12 @@ class Handler(BaseHTTPRequestHandler):
         ]
         for candidate in candidates:
             if os.path.isfile(candidate):
+                return candidate
+        return None
+
+    def _send_apk(self):
+        candidate = self._find_apk()
+        if candidate:
                 with open(candidate, "rb") as fh:
                     data = fh.read()
                 self.send_response(200)
@@ -672,7 +679,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
-        if path == "/app/state":
+        if path == "/app/version":
+            here = os.path.dirname(os.path.abspath(__file__))
+            version = {"versionCode": 1, "versionName": "1.0"}
+            version_path = os.path.join(os.path.dirname(here), "app_version.json")
+            try:
+                with open(version_path) as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict) and "versionCode" in loaded:
+                    version = loaded
+            except Exception:
+                pass
+            apk_path = self._find_apk()
+            sha256 = ""
+            size = 0
+            if apk_path:
+                digest = hashlib.sha256()
+                with open(apk_path, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        digest.update(chunk)
+                sha256 = digest.hexdigest()
+                size = os.path.getsize(apk_path)
+            self._send_json(
+                200,
+                {
+                    "versionCode": int(version.get("versionCode", 1)),
+                    "versionName": str(version.get("versionName", "1.0")),
+                    "size": size,
+                    "sha256": sha256,
+                    "apkUrl": "/app.apk",
+                },
+            )
+        elif path == "/app/state":
             self._send_json(200, app_snapshot())
         elif path == "/app/next-command":
             with APP_LOCK:
