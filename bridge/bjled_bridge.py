@@ -63,6 +63,7 @@ class BLEManager:
         self.last_used = {}  # address -> monotonic time
         self.last_color = {}  # address -> (r, g, b)
         self._color_gen = {}  # address -> latest colour request generation
+        self.last_write_ok = {}  # address -> monotonic time of last successful write
         self.powered = set()  # addresses already sent power-on on this connection
         self.known = {}  # address -> device dict, persisted across restarts
         self._load_known()
@@ -156,6 +157,7 @@ class BLEManager:
                 await self._drop(address)
                 raise
             self.last_used[address] = time.monotonic()
+            self.last_write_ok[address] = time.monotonic()
 
     # --- operations (run via _submit, i.e. in the loop thread) ---
 
@@ -212,6 +214,15 @@ class BLEManager:
             try:
                 async with BleakScanner(on_advertisement):
                     while True:
+                        # Prune dead sessions immediately so status never
+                        # lists a link that is already gone.
+                        for addr, client in list(self.clients.items()):
+                            if not client.is_connected:
+                                self.clients.pop(addr, None)
+                                self.powered.discard(addr)
+                                self.last_color.pop(addr, None)
+                                self.last_used.pop(addr, None)
+                                self.last_write_ok.pop(addr, None)
                         # Rest a connection idle too long: this controller
                         # goes deaf if a connection is held idle for hours.
                         for addr, client in list(self.clients.items()):
@@ -232,7 +243,7 @@ class BLEManager:
                         if addr in self.clients and self.clients[addr].is_connected:
                             continue
                         try:
-                            await self._ensure_connected(addr)
+                            await self._ensure_connected(addr, attempts=1, timeout=10)
                             self.last_used[addr] = time.monotonic()
                             print(f"[bridge] holding connection to {addr}", flush=True)
                         except Exception as exc:
@@ -244,36 +255,44 @@ class BLEManager:
                 print(f"[bridge] supervisor error: {exc}", flush=True)
                 await asyncio.sleep(1)
 
-    async def _ensure_connected(self, address):
+    async def _ensure_connected(self, address, attempts=1, timeout=4.0):
         client = self.clients.get(address)
         if client is not None and client.is_connected:
             return client
+        if client is not None:
+            self.clients.pop(address, None)
         # Prefer the BLEDevice object from the advertisement that just
         # arrived: connecting by bare address re-triggers a lookup that
         # races at weak signal ("device not found").
         target = self.ble_devices.get(address, address)
-        # Weak/intermittent advertisers: retry a few times before giving up.
+        # Bounded attempts: callers (HTTP colour/power) must not wait
+        # tens of seconds on a dead link; the supervisor retries on the
+        # next advertisement instead.
         last_exc = None
         client = None
-        for attempt in range(3):
-            client = BleakClient(target, timeout=15.0)
+        for attempt in range(attempts):
+            client = BleakClient(target, timeout=timeout)
             try:
                 await client.connect()
                 break
             except Exception as exc:
                 last_exc = exc
                 try:
-                    await client.disconnect()
+                    await asyncio.wait_for(client.disconnect(), timeout=2)
                 except Exception:
                     pass
-                if attempt < 2:
+                if attempt < attempts - 1:
                     await asyncio.sleep(2)
         else:
             raise last_exc
         self.clients[address] = client
-        await self._tune_connection(client, address)
+        try:
+            await asyncio.wait_for(self._tune_connection(client, address), timeout=3)
+        except Exception as exc:
+            print(f"[bridge] {address} connection tuning unavailable: {exc}", flush=True)
         self.powered.discard(address)
         self.last_color.pop(address, None)
+        self.last_write_ok.pop(address, None)
         return client
 
     async def _tune_connection(self, client, address):
@@ -318,6 +337,7 @@ class BLEManager:
         self.powered.discard(address)
         self.last_color.pop(address, None)
         self.last_used.pop(address, None)
+        self.last_write_ok.pop(address, None)
         if client is not None and client.is_connected:
             try:
                 await asyncio.wait_for(client.disconnect(), timeout=3)
@@ -377,6 +397,7 @@ class BLEManager:
                 await self._drop(address)
                 raise
             self.last_used[address] = time.monotonic()
+            self.last_write_ok[address] = time.monotonic()
             self.last_color[address] = key
         return {"deduped": False}
 
@@ -389,7 +410,11 @@ class BLEManager:
                     await self._drop(addr)
 
     def connected_addresses(self):
-        return list(self.clients.keys())
+        return [
+            addr
+            for addr, client in list(self.clients.items())
+            if client.is_connected
+        ]
 
     # --- synchronous wrappers for the HTTP thread ---
 
@@ -397,7 +422,7 @@ class BLEManager:
         return self._submit(self.scan(timeout), timeout=timeout + 20)
 
     def power_sync(self, address, on):
-        self._submit(self.power(address, on))
+        self._submit(self.power(address, on), timeout=10)
 
     def color_sync(self, address, r, g, b):
         # Short timeout: a hung write on a dead link should free the
@@ -405,7 +430,7 @@ class BLEManager:
         return self._submit(self.color(address, r, g, b), timeout=5)
 
     def disconnect_sync(self, address=None):
-        self._submit(self.disconnect(address))
+        self._submit(self.disconnect(address), timeout=10)
 
 
 MANAGER = BLEManager() if bleak is not None else None
@@ -434,6 +459,7 @@ DASHBOARD_HTML = """<!doctype html>
   .row { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
   .dot { width: 14px; height: 14px; border-radius: 50%; background: #5f6368; flex: none; }
   .dot.on { background: #34a853; box-shadow: 0 0 10px #34a853; }
+  .dot.stale { background: #f9ab00; box-shadow: 0 0 10px #f9ab00; }
   #status { font-size: 16px; font-weight: 600; }
   #addr { flex: 1; background: #1e2126; color: #e8eaed; border: 1px solid #333842;
           border-radius: 6px; padding: 7px 9px; font-family: ui-monospace, monospace; }
@@ -483,8 +509,12 @@ async function poll(){
     const r = await fetch("/health"); const h = await r.json();
     const addr = $("addr").value.trim().toUpperCase();
     const on = (h.connected||[]).includes(addr);
-    $("dot").className = "dot" + (on ? " on" : "");
-    $("status").textContent = on ? "CONNECTED - holding link" : "not connected (supervisor searching...)";
+    const age = (h.write_age_s||{})[addr];
+    const stale = on && age !== null && age !== undefined && age > 20;
+    $("dot").className = "dot" + (on ? (stale ? " stale" : " on") : "");
+    $("status").textContent = on
+      ? (stale ? "link listed connected but NO successful write for " + age + "s (stale?)" : "CONNECTED - holding link")
+      : "not connected (supervisor searching...)";
     const last = (h.last_color||{})[addr] || (h.last_color||{})[addr.toLowerCase()];
     if(last){ $("swatch").style.background = "rgb("+last.join(",")+")"; $("hex").textContent = hex(last[0],last[1],last[2]); }
     const targets = h.targets || [];
@@ -572,6 +602,14 @@ class Handler(BaseHTTPRequestHandler):
                         else {}
                     ),
                     "targets": sorted(MANAGER.targets) if MANAGER else [],
+                    "write_age_s": (
+                        {
+                            a: round(time.monotonic() - t, 1)
+                            for a, t in MANAGER.last_write_ok.items()
+                        }
+                        if MANAGER
+                        else {}
+                    ),
                 },
             )
         elif path == "/devices":
