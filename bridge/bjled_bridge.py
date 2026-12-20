@@ -1,0 +1,544 @@
+"""BJ_LED_M -> SignalRGB bridge.
+
+SignalRGB add-ons cannot do Bluetooth LE themselves (no Bluetooth module
+is exposed to plugins), so they talk HTTP to this local bridge and this
+bridge talks BLE to the strip, using the protocol documented by the
+Home Assistant BJ_LED integration:
+
+  write characteristic: 0000ee01-0000-1000-8000-00805f9b34fb
+  power on:             69 96 02 01 01
+  power off:            69 96 02 01 00
+  colour:               69 96 05 02 RR GG BB
+
+Endpoints (JSON, http://127.0.0.1:8765):
+  GET  /health     -> {"ok": true, "bleak": true, ...}
+  GET  /devices    -> [{"name": "BJ_LED_M", "address": "AA:BB:..", "rssi": -60}]
+  POST /power      -> {"address": "...", "on": true}
+  POST /color      -> {"address": "...", "r": 255, "g": 0, "b": 0}
+                      (also accepts {"rgb": [r, g, b]})
+  POST /disconnect -> {"address": "..."}   (omit address = disconnect all)
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+try:
+    import bleak
+    from bleak import BleakClient, BleakScanner
+
+    BLEAK_ERROR = None
+except Exception as exc:  # bleak not installed yet
+    bleak = None
+    BLEAK_ERROR = str(exc)
+
+CHAR_UUID = "0000ee01-0000-1000-8000-00805f9b34fb"
+CMD_ON = bytes.fromhex("69 96 02 01 01")
+CMD_OFF = bytes.fromhex("69 96 02 01 00")
+IDLE_DISCONNECT_SECONDS = 120
+KNOWN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bjled_known.json")
+KNOWN_MAX_AGE = 7 * 24 * 3600  # remember a strip for a week without re-hearing it
+
+
+class BLEManager:
+    """Owns one asyncio loop (in its own thread) and all BLE clients."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.lock = asyncio.Lock()  # only used inside loop thread
+        self.clients = {}  # address -> BleakClient
+        self.last_used = {}  # address -> monotonic time
+        self.last_color = {}  # address -> (r, g, b)
+        self.powered = set()  # addresses already sent power-on on this connection
+        self.known = {}  # address -> device dict, persisted across restarts
+        self._load_known()
+        self.scan_lock = asyncio.Lock()  # one BLE scan at a time, process-wide
+        self.ble_devices = {}  # address -> latest BLEDevice object seen
+        self.targets = {
+            addr
+            for addr, entry in self.known.items()
+            if str(entry.get("name", "")).upper().startswith("BJ_LED")
+        }
+        self.hold = False
+        self._supervisor_started = False
+        self.thread = threading.Thread(
+            target=self._run_loop, name="bjled-ble-loop", daemon=True
+        )
+        self.thread.start()
+
+    def _run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def _load_known(self):
+        try:
+            with open(KNOWN_FILE) as fh:
+                self.known = json.load(fh)
+        except Exception:
+            self.known = {}
+
+    def _save_known(self):
+        try:
+            with open(KNOWN_FILE, "w") as fh:
+                json.dump(self.known, fh, indent=2)
+        except Exception:
+            pass
+
+    def known_devices(self):
+        now = time.time()
+        result = []
+        for entry in list(self.known.values()):
+            if now - entry.get("last_seen", 0) < KNOWN_MAX_AGE:
+                result.append({**entry, "cached": True})
+        return result
+
+    def _submit(self, coro, timeout=35):
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        return future.result(timeout=timeout)
+
+    # --- operations (run via _submit, i.e. in the loop thread) ---
+
+    async def scan(self, timeout=8.0):
+        async with self.scan_lock:
+            found = await BleakScanner.discover(timeout=timeout)
+        devices = []
+        for dev in found:
+            name = dev.name or ""
+            if name.upper().startswith("BJ_LED"):
+                entry = {
+                    "name": name,
+                    "address": dev.address,
+                    "rssi": getattr(dev, "rssi", None),
+                    "last_seen": time.time(),
+                    "cached": False,
+                }
+                devices.append(entry)
+                self.known[dev.address] = entry
+                self.targets.add(dev.address)
+                self.ble_devices[dev.address] = dev
+        if devices:
+            self._save_known()
+        return devices
+
+    def start_supervisor(self):
+        """Hold mode: watch for target strips, connect on sight, keep the
+        connection, reconnect on drop. Runs as a task in the BLE loop."""
+        if self._supervisor_started:
+            return
+        self._supervisor_started = True
+        self.hold = True
+        asyncio.run_coroutine_threadsafe(self._supervisor(), self.loop)
+        print(f"[bridge] hold mode ON, watching {sorted(self.targets) or '(any BJ_LED)'}")
+
+    async def _supervisor(self):
+        # Continuous, event-driven scanning: the callback fires the instant
+        # an advertisement arrives, so detection is not poll-bound and
+        # there are no gaps between scan bursts.
+        queue = asyncio.Queue()
+
+        def on_advertisement(device, adv):
+            name = adv.local_name or device.name or ""
+            if device.address in self.targets or name.upper().startswith("BJ_LED"):
+                self.targets.add(device.address)
+                self.ble_devices[device.address] = device
+                queue.put_nowait(device.address)
+
+        while True:
+            try:
+                async with BleakScanner(on_advertisement):
+                    while True:
+                        # Rest a connection idle too long: this controller
+                        # goes deaf if a connection is held idle for hours.
+                        for addr, client in list(self.clients.items()):
+                            if (
+                                client.is_connected
+                                and time.monotonic() - self.last_used.get(addr, 0)
+                                > IDLE_DISCONNECT_SECONDS
+                            ):
+                                await self._drop(addr)
+                        try:
+                            # Wakes instantly when an advertisement arrives;
+                            # the short timeout only drives the idle checks.
+                            addr = await asyncio.wait_for(queue.get(), timeout=0.25)
+                        except asyncio.TimeoutError:
+                            continue
+                        while not queue.empty():
+                            queue.get_nowait()
+                        if addr in self.clients and self.clients[addr].is_connected:
+                            continue
+                        try:
+                            await self._ensure_connected(addr)
+                            self.last_used[addr] = time.monotonic()
+                            print(f"[bridge] holding connection to {addr}", flush=True)
+                        except Exception as exc:
+                            print(
+                                f"[bridge] autoconnect {addr} failed: {exc}",
+                                flush=True,
+                            )
+            except Exception as exc:
+                print(f"[bridge] supervisor error: {exc}", flush=True)
+                await asyncio.sleep(1)
+
+    async def _ensure_connected(self, address):
+        client = self.clients.get(address)
+        if client is not None and client.is_connected:
+            return client
+        # Prefer the BLEDevice object from the advertisement that just
+        # arrived: connecting by bare address re-triggers a lookup that
+        # races at weak signal ("device not found").
+        target = self.ble_devices.get(address, address)
+        # Weak/intermittent advertisers: retry a few times before giving up.
+        last_exc = None
+        client = None
+        for attempt in range(3):
+            client = BleakClient(target, timeout=15.0)
+            try:
+                await client.connect()
+                break
+            except Exception as exc:
+                last_exc = exc
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                if attempt < 2:
+                    await asyncio.sleep(2)
+        else:
+            raise last_exc
+        self.clients[address] = client
+        self.powered.discard(address)
+        self.last_color.pop(address, None)
+        return client
+
+    async def _drop(self, address):
+        client = self.clients.pop(address, None)
+        self.powered.discard(address)
+        self.last_color.pop(address, None)
+        self.last_used.pop(address, None)
+        if client is not None and client.is_connected:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    async def write(self, address, data):
+        async with self.lock:
+            # These controllers silently stop responding on very long-lived
+            # connections (documented in the Home Assistant integration),
+            # so reconnect after a long idle gap.
+            idle = time.monotonic() - self.last_used.get(address, 0)
+            if address in self.clients and idle > IDLE_DISCONNECT_SECONDS:
+                await self._drop(address)
+            client = await self._ensure_connected(address)
+            await client.write_gatt_char(CHAR_UUID, data, response=False)
+            self.last_used[address] = time.monotonic()
+
+    async def power(self, address, on):
+        if on:
+            await self.write(address, CMD_ON)
+            self.powered.add(address)
+        else:
+            async with self.lock:
+                client = await self._ensure_connected(address)
+                await client.write_gatt_char(CHAR_UUID, CMD_OFF, response=False)
+                self.last_used[address] = time.monotonic()
+                self.powered.discard(address)
+                self.last_color.pop(address, None)
+
+    async def color(self, address, r, g, b):
+        key = (r, g, b)
+        if self.last_color.get(address) == key and address in self.powered:
+            return {"deduped": True}
+        async with self.lock:
+            idle = time.monotonic() - self.last_used.get(address, 0)
+            if address in self.clients and idle > IDLE_DISCONNECT_SECONDS:
+                await self._drop(address)
+            client = await self._ensure_connected(address)
+            if address not in self.powered:
+                await client.write_gatt_char(CHAR_UUID, CMD_ON, response=False)
+                self.powered.add(address)
+            packet = bytes([0x69, 0x96, 0x05, 0x02, r, g, b])
+            await client.write_gatt_char(CHAR_UUID, packet, response=False)
+            self.last_used[address] = time.monotonic()
+            self.last_color[address] = key
+        return {"deduped": False}
+
+    async def disconnect(self, address=None):
+        async with self.lock:
+            if address:
+                await self._drop(address)
+            else:
+                for addr in list(self.clients):
+                    await self._drop(addr)
+
+    def connected_addresses(self):
+        return list(self.clients.keys())
+
+    # --- synchronous wrappers for the HTTP thread ---
+
+    def scan_sync(self, timeout=8.0):
+        return self._submit(self.scan(timeout), timeout=timeout + 20)
+
+    def power_sync(self, address, on):
+        self._submit(self.power(address, on))
+
+    def color_sync(self, address, r, g, b):
+        return self._submit(self.color(address, r, g, b))
+
+    def disconnect_sync(self, address=None):
+        self._submit(self.disconnect(address))
+
+
+MANAGER = BLEManager() if bleak is not None else None
+
+
+def clamp255(value):
+    return max(0, min(255, int(value)))
+
+
+DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BJ_LED Bridge Dashboard</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #14161a; color: #e8eaed;
+         margin: 0; display: flex; justify-content: center; }
+  main { width: 460px; max-width: 94vw; padding: 24px 0 40px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #9aa0a6; font-size: 13px; margin-bottom: 16px; }
+  #swatch { height: 180px; border-radius: 12px; border: 1px solid #333842;
+            background: #22252b; display: flex; align-items: flex-end;
+            padding: 12px; box-sizing: border-box; transition: background .2s; }
+  #swatch span { background: rgba(0,0,0,.55); padding: 4px 10px; border-radius: 6px;
+                 font-family: ui-monospace, monospace; font-size: 14px; }
+  .row { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
+  .dot { width: 14px; height: 14px; border-radius: 50%; background: #5f6368; flex: none; }
+  .dot.on { background: #34a853; box-shadow: 0 0 10px #34a853; }
+  #status { font-size: 16px; font-weight: 600; }
+  #addr { flex: 1; background: #1e2126; color: #e8eaed; border: 1px solid #333842;
+          border-radius: 6px; padding: 7px 9px; font-family: ui-monospace, monospace; }
+  .grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 14px; }
+  .grid button, .wide button { border: 0; border-radius: 8px; padding: 12px 0;
+          color: #fff; font-weight: 700; cursor: pointer; font-size: 13px; }
+  .grid button:active, .wide button:active { transform: scale(.96); }
+  .wide { display: flex; gap: 8px; margin-top: 8px; }
+  .wide button { flex: 1; background: #2f6f4e; }
+  .wide button.off { background: #7a2e2e; }
+  input[type=color] { width: 64px; height: 44px; border: 0; background: none; cursor: pointer; }
+  #log { margin-top: 18px; font-family: ui-monospace, monospace; font-size: 12px;
+         color: #9aa0a6; white-space: pre-wrap; height: 150px; overflow-y: auto;
+         background: #1b1e24; border-radius: 8px; padding: 10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>BJ_LED Bridge</h1>
+  <div class="sub">Live status of the Bluetooth strip via the local bridge. Keep this tab open while testing distance.</div>
+  <div id="swatch"><span id="hex">no colour sent yet</span></div>
+  <div class="row"><div class="dot" id="dot"></div><div id="status">checking bridge...</div></div>
+  <div class="row"><label for="addr">Address</label><input id="addr" value="02:24:05:15:CF:B5"></div>
+  <div class="row"><input type="color" id="picker" value="#ff0000">
+    <button id="send" style="flex:1;background:#3c4043;border:0;border-radius:8px;padding:12px 0;color:#fff;font-weight:700;cursor:pointer;">Send picked colour</button></div>
+  <div class="grid" id="presets"></div>
+  <div class="wide"><button id="on">Power ON</button><button id="off" class="off">Power OFF</button></div>
+  <div id="log"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const PRESETS = [["Red",255,0,0],["Green",0,255,0],["Blue",0,0,255],["Yellow",255,255,0],
+  ["Magenta",255,0,255],["Cyan",0,255,255],["Orange",255,128,0],["White",255,255,255],
+  ["Purple",128,0,255],["Pink",255,128,255]];
+function log(msg){ const el=$("log"); el.textContent += new Date().toLocaleTimeString()+"  "+msg+"\\n"; el.scrollTop=el.scrollHeight; }
+function hex(r,g,b){ return "#"+[r,g,b].map(v=>v.toString(16).padStart(2,"0")).join("").toUpperCase(); }
+async function post(path, body){
+  try{
+    const r = await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const j = await r.json().catch(()=>({}));
+    log(path+" -> HTTP "+r.status+" "+JSON.stringify(j));
+    if(!r.ok) log("  (failed: strip out of range or not connected)");
+  }catch(e){ log(path+" -> ERROR "+e); }
+}
+async function poll(){
+  try{
+    const r = await fetch("/health"); const h = await r.json();
+    const addr = $("addr").value.trim().toUpperCase();
+    const on = (h.connected||[]).includes(addr);
+    $("dot").className = "dot" + (on ? " on" : "");
+    $("status").textContent = on ? "CONNECTED - holding link" : "not connected (supervisor searching...)";
+    const last = (h.last_color||{})[addr] || (h.last_color||{})[addr.toLowerCase()];
+    if(last){ $("swatch").style.background = "rgb("+last.join(",")+")"; $("hex").textContent = hex(last[0],last[1],last[2]); }
+    const targets = h.targets || [];
+    if(targets.length && !targets.includes($("addr").value.trim().toUpperCase())) { /* keep user value */ }
+  }catch(e){ $("status").textContent = "bridge not reachable ("+e+")"; }
+}
+PRESETS.forEach(([name,r,g,b])=>{
+  const btn=document.createElement("button"); btn.textContent=name;
+  btn.style.background="rgb("+r+","+g+","+b+")";
+  if(name==="White"||name==="Yellow") btn.style.color="#111";
+  btn.onclick=()=>post("/color",{address:$("addr").value.trim(),r,g,b});
+  $("presets").appendChild(btn);
+});
+$("send").onclick=()=>{
+  const v=$("picker").value;
+  post("/color",{address:$("addr").value.trim(),r:parseInt(v.slice(1,3),16),g:parseInt(v.slice(3,5),16),b:parseInt(v.slice(5,7),16)});
+};
+$("on").onclick=()=>post("/power",{address:$("addr").value.trim(),on:true});
+$("off").onclick=()=>post("/power",{address:$("addr").value.trim(),on:false});
+setInterval(poll,500); poll();
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        print(f"[bridge] {self.address_string()} {fmt % args}")
+
+    def _send_json(self, status, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, html):
+        body = html.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self._send_json(204, {})
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        return json.loads(self.rfile.read(length).decode() or "{}")
+
+    def _require_bleak(self):
+        if MANAGER is None:
+            self._send_json(
+                503,
+                {
+                    "error": "bleak is not installed. Run: pip install bleak",
+                    "detail": BLEAK_ERROR,
+                },
+            )
+            return False
+        return True
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/", "/dashboard", "/dashboard.html"):
+            self._send_html(DASHBOARD_HTML)
+        elif path == "/health":
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "bleak": bleak is not None,
+                    "connected": MANAGER.connected_addresses() if MANAGER else [],
+                    "last_color": (
+                        {a: list(v) for a, v in MANAGER.last_color.items()}
+                        if MANAGER
+                        else {}
+                    ),
+                    "targets": sorted(MANAGER.targets) if MANAGER else [],
+                },
+            )
+        elif path == "/devices":
+            if not self._require_bleak():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            try:
+                timeout = float(qs.get("timeout", ["8"])[0])
+            except ValueError:
+                timeout = 8.0
+            try:
+                fresh = MANAGER.scan_sync(timeout)
+                # Merge in strips heard recently but not in this scan
+                # (these controllers advertise very infrequently at range).
+                fresh_addrs = {d["address"] for d in fresh}
+                merged = fresh + [
+                    d for d in MANAGER.known_devices() if d["address"] not in fresh_addrs
+                ]
+                self._send_json(200, merged)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+        else:
+            self._send_json(404, {"error": f"unknown path: {path}"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            body = self._read_json()
+        except Exception as exc:
+            self._send_json(400, {"error": f"bad JSON: {exc}"})
+            return
+        if not self._require_bleak():
+            return
+        try:
+            if path == "/power":
+                MANAGER.power_sync(body["address"], bool(body.get("on", True)))
+                self._send_json(200, {"ok": True})
+            elif path == "/color":
+                if "rgb" in body:
+                    r, g, b = (clamp255(v) for v in body["rgb"][:3])
+                else:
+                    r, g, b = clamp255(body["r"]), clamp255(body["g"]), clamp255(body["b"])
+                result = MANAGER.color_sync(body["address"], r, g, b)
+                self._send_json(200, {"ok": True, **result})
+            elif path == "/disconnect":
+                MANAGER.disconnect_sync(body.get("address"))
+                self._send_json(200, {"ok": True})
+            else:
+                self._send_json(404, {"error": f"unknown path: {path}"})
+        except KeyError as exc:
+            self._send_json(400, {"error": f"missing field: {exc}"})
+        except Exception as exc:
+            self._send_json(500, {"error": str(exc)})
+
+
+def main():
+    parser = argparse.ArgumentParser(description="BJ_LED_M BLE bridge for SignalRGB")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--hold",
+        action="store_true",
+        help="continuously watch for known BJ_LED strips, connect on sight and hold the connection",
+    )
+    args = parser.parse_args()
+
+    if args.hold and MANAGER is not None:
+        MANAGER.start_supervisor()
+
+    if MANAGER is None:
+        print(f"[bridge] WARNING: bleak unavailable ({BLEAK_ERROR})")
+        print("[bridge] Install it with: pip install bleak")
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"[bridge] BJ_LED bridge listening on http://{args.host}:{args.port}")
+    print("[bridge] Keep this window open. Press Ctrl+C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[bridge] Stopped.")
+
+
+if __name__ == "__main__":
+    main()
