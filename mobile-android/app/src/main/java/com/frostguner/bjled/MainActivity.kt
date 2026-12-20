@@ -24,9 +24,11 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
-import android.media.MediaRecorder
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -87,6 +89,7 @@ class MainActivity : Activity() {
         private val CHAR_UUID: UUID = UUID.fromString("0000ee01-0000-1000-8000-00805f9b34fb")
         private const val PERMISSION_REQUEST = 42
         private const val AUDIO_PERMISSION_REQUEST = 43
+        private const val PHONE_AUDIO_CAPTURE_REQUEST = 9900
         private const val SCAN_TIMEOUT_MS = 15_000L
     }
 
@@ -131,8 +134,10 @@ class MainActivity : Activity() {
     private var musicHue = 0.0
     private var audioRecord: AudioRecord? = null
     private var musicThread: Thread? = null
+    private var playbackConfig: AudioPlaybackCaptureConfiguration? = null
 
     private lateinit var statusText: TextView
+    private lateinit var connBadge: TextView
     private lateinit var deviceList: LinearLayout
     private lateinit var scanButton: Button
     private lateinit var powerButton: Button
@@ -236,7 +241,10 @@ class MainActivity : Activity() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    runOnUiThread { setStatus("Connected — discovering services…") }
+                    runOnUiThread {
+                        setStatus("Connected — discovering services…")
+                        updateConnBadge()
+                    }
                     g.discoverServices()
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
@@ -248,6 +256,7 @@ class MainActivity : Activity() {
                     runOnUiThread {
                         setStatus("Disconnected")
                         updatePowerButton()
+                        updateConnBadge()
                     }
                 }
             }
@@ -277,7 +286,9 @@ class MainActivity : Activity() {
                 } else {
                     sendColorRaw(redSeek.progress, greenSeek.progress, blueSeek.progress)
                 }
+                updateConnBadge()
             }
+            saveLastDevice(g.device.address)
         }
     }
 
@@ -288,6 +299,7 @@ class MainActivity : Activity() {
         scanner = bluetoothAdapter?.bluetoothLeScanner
         buildUi()
         startBridgeSync()
+        tryAutoConnect()
         if (bluetoothAdapter == null) {
             setStatus("Bluetooth is not available on this phone")
             scanButton.isEnabled = false
@@ -337,6 +349,14 @@ class MainActivity : Activity() {
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         root.addView(statusText)
+
+        connBadge = TextView(this).apply {
+            text = "Connection: ○ Disconnected"
+            textSize = 14f
+            setTextColor(Color.LTGRAY)
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        root.addView(connBadge)
 
         scanButton = Button(this).apply {
             text = "Scan for BJ_LED_M"
@@ -497,7 +517,7 @@ class MainActivity : Activity() {
         root.addView(musicModeButton)
 
         musicButton = Button(this).apply {
-            text = "Mic Music: Off"
+            text = "Phone Audio: Off"
             background = roundedBg(Color.rgb(180, 83, 9), 12)
             setTextColor(Color.WHITE)
             minHeight = dp(52)
@@ -506,7 +526,7 @@ class MainActivity : Activity() {
         root.addView(musicButton)
 
         musicStats = TextView(this).apply {
-            text = "Music idle. Tap Mic Music and play music near the phone."
+            text = "Phone audio mode: play music on the phone (system audio), then tap Phone Audio to start"
             textSize = 13f
             setTextColor(Color.LTGRAY)
         }
@@ -622,6 +642,36 @@ class MainActivity : Activity() {
         statusText.text = text
     }
 
+    private fun updateConnBadge() {
+        val text = when {
+            connectedAddress != null ->
+                "Connection: ● Connected to ${connectedDeviceName ?: connectedAddress}"
+            gatt != null -> "Connection: ● Connecting…"
+            else -> "Connection: ○ Disconnected"
+        }
+        if (::connBadge.isInitialized) connBadge.text = text
+    }
+
+    private fun saveLastDevice(address: String) {
+        getSharedPreferences("bjled", MODE_PRIVATE).edit()
+            .putString("last_device_address", address)
+            .apply()
+    }
+
+    // Auto-connect: if the last used device address is known, connect to it
+    // without requiring a manual scan.
+    private fun tryAutoConnect() {
+        val saved = getSharedPreferences("bjled", MODE_PRIVATE)
+            .getString("last_device_address", null) ?: return
+        if (bluetoothAdapter == null) return
+        try {
+            val dev = bluetoothAdapter?.getRemoteDevice(saved)
+            if (dev != null) connectTo(dev)
+        } catch (e: Exception) {
+            // invalid saved address; fall back to manual scan
+        }
+    }
+
     private fun updatePowerButton() {
         powerButton.text = if (powerOn) "Power: ON — tap to turn off" else "Power: OFF — tap to turn on"
     }
@@ -710,11 +760,30 @@ class MainActivity : Activity() {
             } else {
                 setStatus("Bluetooth permission denied — feature unavailable")
             }
-        } else if (requestCode == AUDIO_PERMISSION_REQUEST) {
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startMusicInternal()
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PHONE_AUDIO_CAPTURE_REQUEST) {
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                try {
+                    val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                    if (pm == null) {
+                        setStatus("MediaProjection manager unavailable")
+                        return
+                    }
+                    val projection = pm.getMediaProjection(resultCode, data)
+                    val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .build()
+                    playbackConfig = config
+                    startMusicInternal()
+                } catch (e: Exception) {
+                    setStatus("Audio capture setup failed: ${e.message}")
+                }
             } else {
-                setStatus("Microphone permission denied — music mode unavailable")
+                setStatus("Audio capture cancelled")
             }
         }
     }
@@ -749,6 +818,7 @@ class MainActivity : Activity() {
         controlChar = null
         connectedAddress = null
         powerOn = false
+        runOnUiThread { updateConnBadge() }
     }
 
     private fun writeBytes(bytes: ByteArray): Boolean {
@@ -907,43 +977,56 @@ class MainActivity : Activity() {
     }
 
     private fun startMusic() {
+        if (musicOn) return
         if (controlChar == null) {
             Toast.makeText(this, "Connect to the strip first", Toast.LENGTH_SHORT).show()
             return
         }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), AUDIO_PERMISSION_REQUEST)
-            setStatus("Grant microphone permission, then tap Mic Music again")
+        if (Build.VERSION.SDK_INT < 29) {
+            setStatus("Phone audio capture requires Android 10 (API 29)+")
             return
         }
-        startMusicInternal()
+        val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (pm == null) {
+            setStatus("MediaProjection manager unavailable")
+            return
+        }
+        // Launch the system projection picker; on result we build an
+        // AudioRecord with an AudioPlaybackCaptureConfiguration.
+        val intent = pm.createScreenCaptureIntent()
+        startActivityForResult(intent, PHONE_AUDIO_CAPTURE_REQUEST)
     }
 
     private fun startMusicInternal() {
         if (musicOn) return
         musicOn = true
         musicHue = 0.0
-        musicButton.text = "Mic Music: On (tap to stop)"
-        musicStats.text = "Listening… play music near the phone"
+        musicButton.text = "Phone Audio: On (tap to stop)"
+        musicStats.text = "Listening… play system audio (phone audio) — play music on the phone"
         musicThread = Thread {
             val sampleRate = 44100
             val bufSize = 1024
             val rec = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufSize * 2
-                )
+                val config = playbackConfig
+                    ?: throw Exception("phone audio capture config not ready")
+                val audioFormat = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build()
+                AudioRecord.Builder()
+                    .setAudioPlaybackCaptureConfig(config)
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(bufSize * 2)
+                    .build()
             } catch (e: Exception) {
                 null
             }
             if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
                 musicOn = false
                 runOnUiThread {
-                    musicButton.text = "Mic Music: Off"
-                    musicStats.text = "Microphone could not be opened on this phone"
+                    musicButton.text = "Phone Audio: Off"
+                    musicStats.text = "Phone audio capture could not be opened on this phone"
                 }
                 return@Thread
             }
@@ -1016,9 +1099,10 @@ class MainActivity : Activity() {
             }
             rec.release()
             audioRecord = null
+            playbackConfig = null
         }.apply {
             isDaemon = true
-            name = "music-mic"
+            name = "music-capture"
         }.also { it.start() }
     }
 
@@ -1029,9 +1113,9 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             // already stopped
         }
-        if (::musicButton.isInitialized) musicButton.text = "Mic Music: Off"
+        if (::musicButton.isInitialized) musicButton.text = "Phone Audio: Off"
         if (::musicStats.isInitialized) {
-            musicStats.text = "Music off. Bass/mid/treble were ${"%.2f".format(musicBass)}/${"%.2f".format(musicMid)}/${"%.2f".format(musicTreble)}"
+            musicStats.text = "Phone audio off. Bass/mid/treble were ${"%.2f".format(musicBass)}/${"%.2f".format(musicMid)}/${"%.2f".format(musicTreble)}"
         }
     }
 
@@ -1269,17 +1353,7 @@ class MainActivity : Activity() {
                             sensitivitySeek.progress = cmd.optInt("sensitivity", 100)
                         }
                         val on = cmd.optBoolean("on", true)
-                        if (on && !musicOn) {
-                            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                                requestPermissions(
-                                    arrayOf(Manifest.permission.RECORD_AUDIO),
-                                    AUDIO_PERMISSION_REQUEST
-                                )
-                                err = "microphone permission requested - approve it, then resend music on"
-                            } else {
-                                startMusicInternal()
-                            }
-                        }
+                        if (on && !musicOn) startMusic()
                         if (!on && musicOn) stopMusic()
                     }
                     else -> err = "unknown action: $action"
