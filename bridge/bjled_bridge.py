@@ -435,6 +435,34 @@ class BLEManager:
 
 MANAGER = BLEManager() if bleak is not None else None
 
+# --- Phone app live-control channel (PC -> phone app -> strip) ---
+# The Android app polls GET /app/next-command, executes the command over
+# BLE, POSTs the result, and heartbeats its state to POST /app/state.
+APP_LOCK = threading.Lock()
+APP_STATE = {
+    "state": None,
+    "last_seen_monotonic": 0.0,
+    "pending": [],
+    "results": [],
+    "next_id": 1,
+}
+
+
+def app_snapshot():
+    with APP_LOCK:
+        age = (
+            time.monotonic() - APP_STATE["last_seen_monotonic"]
+            if APP_STATE["last_seen_monotonic"]
+            else None
+        )
+        return {
+            "online": age is not None and age < 10,
+            "age_s": round(age, 1) if age is not None else None,
+            "state": APP_STATE["state"],
+            "pending": list(APP_STATE["pending"]),
+            "results": list(APP_STATE["results"][-20:]),
+        }
+
 
 def clamp255(value):
     return max(0, min(255, int(value)))
@@ -487,6 +515,14 @@ DASHBOARD_HTML = """<!doctype html>
     <button id="send" style="flex:1;background:#3c4043;border:0;border-radius:8px;padding:12px 0;color:#fff;font-weight:700;cursor:pointer;">Send picked colour</button></div>
   <div class="grid" id="presets"></div>
   <div class="wide"><button id="on">Power ON</button><button id="off" class="off">Power OFF</button></div>
+  <h2 style="font-size:16px;margin:22px 0 4px;">Phone App — Live Control (via app)</h2>
+  <div class="row"><div class="dot" id="appDot"></div><div id="appStatus">phone app not seen yet</div></div>
+  <div class="grid" style="grid-template-columns:repeat(2,1fr);">
+    <button id="appScan" style="background:#3c4043;">App: Scan</button>
+    <button id="appPowerOn" style="background:#2f6f4e;">App: Power ON</button>
+    <button id="appPowerOff" style="background:#7a2e2e;">App: Power OFF</button>
+    <button id="appBlue" style="background:#1a56db;">App: Blue</button>
+  </div>
   <div id="log"></div>
 </main>
 <script>
@@ -519,6 +555,16 @@ async function poll(){
     if(last){ $("swatch").style.background = "rgb("+last.join(",")+")"; $("hex").textContent = hex(last[0],last[1],last[2]); }
     const targets = h.targets || [];
     if(targets.length && !targets.includes($("addr").value.trim().toUpperCase())) { /* keep user value */ }
+    const pa = h.phone_app || {};
+    const paOn = !!pa.online;
+    $("appDot").className = "dot" + (paOn ? " on" : "");
+    if(paOn && pa.state){
+      const s = pa.state;
+      const cn = s.connected ? ("strip " + (s.name || s.address || "") ) : "strip not connected";
+      $("appStatus").textContent = "app online (" + (pa.age_s ?? "?") + "s ago) - " + cn;
+    } else {
+      $("appStatus").textContent = "phone app not seen yet - open BJ LED Control on the phone (same Wi-Fi)";
+    }
   }catch(e){ $("status").textContent = "bridge not reachable ("+e+")"; }
 }
 PRESETS.forEach(([name,r,g,b])=>{
@@ -534,6 +580,11 @@ $("send").onclick=()=>{
 };
 $("on").onclick=()=>post("/power",{address:$("addr").value.trim(),on:true});
 $("off").onclick=()=>post("/power",{address:$("addr").value.trim(),on:false});
+function appCommand(body){ post("/app/command", body); }
+$("appScan").onclick=()=>appCommand({action:"scan"});
+$("appPowerOn").onclick=()=>appCommand({action:"power",on:true});
+$("appPowerOff").onclick=()=>appCommand({action:"power",on:false});
+$("appBlue").onclick=()=>appCommand({action:"color",r:0,g:0,b:255});
 setInterval(poll,500); poll();
 </script>
 </body>
@@ -612,7 +663,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
-        if path in ("/app.apk", "/BJLED-Control.apk"):
+        if path == "/app/state":
+            self._send_json(200, app_snapshot())
+        elif path == "/app/next-command":
+            with APP_LOCK:
+                cmd = APP_STATE["pending"].pop(0) if APP_STATE["pending"] else None
+            self._send_json(200, {"command": cmd})
+        elif path in ("/app.apk", "/BJLED-Control.apk"):
             self._send_apk()
         elif path in ("/", "/dashboard", "/dashboard.html"):
             self._send_html(DASHBOARD_HTML)
@@ -637,6 +694,11 @@ class Handler(BaseHTTPRequestHandler):
                         if MANAGER
                         else {}
                     ),
+                    "phone_app": {
+                        "online": app_snapshot()["online"],
+                        "age_s": app_snapshot()["age_s"],
+                        "state": app_snapshot()["state"],
+                    },
                 },
             )
         elif path == "/devices":
@@ -667,6 +729,41 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
         except Exception as exc:
             self._send_json(400, {"error": f"bad JSON: {exc}"})
+            return
+        # Phone-app channel (does not require BLE locally)
+        if path == "/app/state":
+            with APP_LOCK:
+                APP_STATE["state"] = body
+                APP_STATE["last_seen_monotonic"] = time.monotonic()
+            self._send_json(200, {"ok": True})
+            return
+        if path == "/app/command":
+            if "action" not in body:
+                self._send_json(400, {"error": "missing field: 'action'"})
+                return
+            with APP_LOCK:
+                cmd_id = APP_STATE["next_id"]
+                APP_STATE["next_id"] += 1
+                cmd = dict(body)
+                cmd["id"] = cmd_id
+                cmd["queued_at"] = time.time()
+                APP_STATE["pending"].append(cmd)
+            self._send_json(200, {"ok": True, "id": cmd_id})
+            return
+        if path == "/app/command-result":
+            entry = {
+                "id": body.get("id"),
+                "ok": bool(body.get("ok")),
+                "error": body.get("error", ""),
+                "at": time.time(),
+            }
+            with APP_LOCK:
+                APP_STATE["results"].append(entry)
+                APP_STATE["results"] = APP_STATE["results"][-50:]
+                if isinstance(body.get("state"), dict):
+                    APP_STATE["state"] = body["state"]
+                    APP_STATE["last_seen_monotonic"] = time.monotonic()
+            self._send_json(200, {"ok": True})
             return
         if not self._require_bleak():
             return

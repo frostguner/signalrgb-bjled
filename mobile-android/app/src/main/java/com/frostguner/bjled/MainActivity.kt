@@ -23,14 +23,21 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import org.json.JSONArray
+import org.json.JSONObject
 
 class MainActivity : Activity() {
 
@@ -52,6 +59,10 @@ class MainActivity : Activity() {
     private var powerOn = false
     private var strobeOn = false
     private var lastSendMs = 0L
+    private var connectedDeviceName: String? = null
+    private val foundDevices = mutableListOf<Pair<String, String>>()
+    private val foundDeviceMap = mutableMapOf<String, BluetoothDevice>()
+    @Volatile private var bridgeRunning = false
 
     private lateinit var statusText: TextView
     private lateinit var deviceList: LinearLayout
@@ -64,6 +75,8 @@ class MainActivity : Activity() {
     private lateinit var greenSeek: SeekBar
     private lateinit var blueSeek: SeekBar
     private lateinit var brightnessSeek: SeekBar
+    private lateinit var bridgeUrlEdit: EditText
+    private lateinit var bridgeStatus: TextView
 
     private val foundAddresses = mutableSetOf<String>()
 
@@ -83,6 +96,10 @@ class MainActivity : Activity() {
             val name = device.name ?: result.scanRecord?.deviceName ?: return
             if (!name.uppercase().startsWith("BJ_LED")) return
             if (!foundAddresses.add(device.address)) return
+            synchronized(foundDevices) {
+                foundDevices.add(name to device.address)
+                foundDeviceMap[device.address] = device
+            }
             runOnUiThread {
                 val btn = Button(this@MainActivity)
                 btn.text = "$name\n${device.address}"
@@ -115,6 +132,7 @@ class MainActivity : Activity() {
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     controlChar = null
                     connectedAddress = null
+                    connectedDeviceName = null
                     powerOn = false
                     stopStrobe()
                     runOnUiThread {
@@ -139,6 +157,7 @@ class MainActivity : Activity() {
             char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
             controlChar = char
             connectedAddress = g.device.address
+            connectedDeviceName = g.device.name
             runOnUiThread {
                 setStatus("Connected to ${g.device.name ?: g.device.address} — ready")
                 sendPower(true)
@@ -153,6 +172,7 @@ class MainActivity : Activity() {
         bluetoothAdapter = manager?.adapter
         scanner = bluetoothAdapter?.bluetoothLeScanner
         buildUi()
+        startBridgeSync()
         if (bluetoothAdapter == null) {
             setStatus("Bluetooth is not available on this phone")
             scanButton.isEnabled = false
@@ -160,6 +180,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        bridgeRunning = false
         stopStrobe()
         stopScan()
         disconnect()
@@ -267,6 +288,43 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, 0)
         }
         root.addView(strobeButton)
+
+        val bridgeLabel = TextView(this).apply {
+            text = "PC Bridge (live control from PC)"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(16), 0, dp(6))
+        }
+        root.addView(bridgeLabel)
+
+        bridgeUrlEdit = EditText(this).apply {
+            setText(
+                getSharedPreferences("bjled", MODE_PRIVATE)
+                    .getString("bridge_url", "http://10.0.0.67:8765") ?: "http://10.0.0.67:8765"
+            )
+            setSingleLine(true)
+            textSize = 14f
+        }
+        root.addView(bridgeUrlEdit)
+
+        val saveBridge = Button(this).apply {
+            text = "Save Bridge URL"
+            setOnClickListener {
+                getSharedPreferences("bjled", MODE_PRIVATE).edit()
+                    .putString("bridge_url", bridgeUrlEdit.text.toString().trim())
+                    .apply()
+                Toast.makeText(this@MainActivity, "Bridge URL saved", Toast.LENGTH_SHORT).show()
+            }
+        }
+        root.addView(saveBridge)
+
+        bridgeStatus = TextView(this).apply {
+            text = "Bridge: starting…"
+            textSize = 13f
+            setTextColor(Color.LTGRAY)
+            setPadding(0, dp(6), 0, 0)
+        }
+        root.addView(bridgeStatus)
 
         val hint = TextView(this).apply {
             text = "Phone must be within Bluetooth range of the strip. Keep this app in the foreground while using strobe."
@@ -489,5 +547,158 @@ class MainActivity : Activity() {
         strobeOn = false
         handler.removeCallbacks(strobeRunnable)
         if (::strobeButton.isInitialized) strobeButton.text = "Strobe: Off"
+    }
+
+    // ---------- PC bridge live control ----------
+
+    private fun bridgeBaseUrl(): String {
+        val saved = getSharedPreferences("bjled", MODE_PRIVATE)
+            .getString("bridge_url", "http://10.0.0.67:8765") ?: "http://10.0.0.67:8765"
+        return saved.trim().trimEnd('/')
+    }
+
+    private fun httpJson(method: String, urlStr: String, body: JSONObject?): JSONObject? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 3000
+                readTimeout = 5000
+                requestMethod = method
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            try {
+                JSONObject(text)
+            } catch (e: Exception) {
+                null
+            }
+        } catch (e: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun currentStateJson(): JSONObject {
+        val o = JSONObject()
+        o.put("connected", controlChar != null && gatt != null)
+        connectedAddress?.let { o.put("address", it) }
+        connectedDeviceName?.let { o.put("name", it) }
+        o.put("power", powerOn)
+        o.put(
+            "color",
+            JSONObject()
+                .put("r", redSeek.progress)
+                .put("g", greenSeek.progress)
+                .put("b", blueSeek.progress)
+        )
+        o.put("brightness", brightnessSeek.progress)
+        o.put("strobe", strobeOn)
+        o.put("scanning", scanning)
+        val devs = JSONArray()
+        synchronized(foundDevices) {
+            for ((name, addr) in foundDevices) {
+                devs.put(JSONObject().put("name", name).put("address", addr))
+            }
+        }
+        o.put("devices", devs)
+        o.put("appVersion", "1.1")
+        return o
+    }
+
+    private fun startBridgeSync() {
+        if (bridgeRunning) return
+        bridgeRunning = true
+        Thread {
+            while (bridgeRunning) {
+                val base = bridgeBaseUrl()
+                val stateResp = httpJson("POST", "$base/app/state", currentStateJson())
+                if (stateResp == null) {
+                    runOnUiThread {
+                        bridgeStatus.text =
+                            "Bridge unreachable: $base (is the PC bridge running? same Wi-Fi?)"
+                    }
+                } else {
+                    runOnUiThread { bridgeStatus.text = "Bridge connected: $base" }
+                    val resp = httpJson("GET", "$base/app/next-command", null)
+                    val cmd = resp?.optJSONObject("command")
+                    if (cmd != null) executeCommand(cmd)
+                }
+                try {
+                    Thread.sleep(1000)
+                } catch (e: InterruptedException) {
+                    break
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "bridge-sync"
+        }.start()
+    }
+
+    private fun executeCommand(cmd: JSONObject) {
+        val id = cmd.optInt("id", -1)
+        val action = cmd.optString("action")
+        var ok = false
+        var err = ""
+        val latch = CountDownLatch(1)
+        runOnUiThread {
+            try {
+                when (action) {
+                    "scan" -> startScan()
+                    "connect" -> {
+                        val addr = cmd.optString("address")
+                        val dev = foundDeviceMap[addr] ?: try {
+                            bluetoothAdapter?.getRemoteDevice(addr)
+                        } catch (e: Exception) {
+                            null
+                        }
+                        if (dev == null) err = "device not found: $addr" else connectTo(dev)
+                    }
+                    "disconnect" -> disconnect()
+                    "power" -> {
+                        if (controlChar == null) err = "not connected" else sendPower(cmd.optBoolean("on", true))
+                    }
+                    "color" -> {
+                        redSeek.progress = cmd.optInt("r", 0)
+                        greenSeek.progress = cmd.optInt("g", 0)
+                        blueSeek.progress = cmd.optInt("b", 0)
+                        updatePreviewAndSend(force = true)
+                        if (controlChar == null) err = "not connected"
+                    }
+                    "brightness" -> {
+                        brightnessSeek.progress = cmd.optInt("percent", cmd.optInt("value", 100))
+                        updatePreviewAndSend(force = true)
+                    }
+                    "strobe" -> {
+                        val on = cmd.optBoolean("on", true)
+                        if (on && !strobeOn) toggleStrobe()
+                        if (!on && strobeOn) stopStrobe()
+                        if (on && controlChar == null) err = "not connected"
+                    }
+                    else -> err = "unknown action: $action"
+                }
+                ok = err.isEmpty()
+            } catch (e: Exception) {
+                err = e.message ?: e.toString()
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(8, TimeUnit.SECONDS)
+        val result = JSONObject()
+        result.put("id", id)
+        result.put("ok", ok)
+        result.put("error", err)
+        result.put("state", currentStateJson())
+        httpJson("POST", "${bridgeBaseUrl()}/app/command-result", result)
+        runOnUiThread {
+            bridgeStatus.text = "Last PC command: $action -> ${if (ok) "ok" else err}"
+        }
     }
 }
