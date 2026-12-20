@@ -39,6 +39,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -135,6 +136,7 @@ class MainActivity : Activity() {
     private var audioRecord: AudioRecord? = null
     private var musicThread: Thread? = null
     private var playbackConfig: AudioPlaybackCaptureConfiguration? = null
+    private val modeTabButtons = mutableListOf<Button>()
 
     private lateinit var statusText: TextView
     private lateinit var connBadge: TextView
@@ -153,7 +155,6 @@ class MainActivity : Activity() {
     private lateinit var smoothButton: Button
     private lateinit var smoothStats: TextView
     private lateinit var musicButton: Button
-    private lateinit var musicModeButton: Button
     private lateinit var musicStats: TextView
     private lateinit var sensitivitySeek: SeekBar
     private lateinit var updateButton: Button
@@ -358,6 +359,59 @@ class MainActivity : Activity() {
         }
         root.addView(connBadge)
 
+        val hint = TextView(this).apply {
+            text = "Phone must be within Bluetooth range of the strip. Keep this app in the foreground while using strobe."
+            textSize = 12f
+            setTextColor(Color.GRAY)
+            setPadding(0, dp(12), 0, 0)
+        }
+        root.addView(hint)
+
+        // Tab containers: Control / Smoothness / Music / Bridge
+        val tabControl = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val tabSmooth = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val tabMusic = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val tabBridge = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val content = FrameLayout(this)
+        content.addView(tabControl)
+        content.addView(tabSmooth)
+        content.addView(tabMusic)
+        content.addView(tabBridge)
+        tabControl.visibility = View.VISIBLE
+        tabSmooth.visibility = View.GONE
+        tabMusic.visibility = View.GONE
+        tabBridge.visibility = View.GONE
+        root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f).apply { height = 0 })
+
+        // Bottom tab bar
+        val tabBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val tabTitles = listOf("Control", "Smoothness", "Music", "Bridge")
+        val tabButtons = mutableListOf<Button>()
+        tabTitles.forEachIndexed { idx, t ->
+            val b = Button(this).apply {
+                text = t
+                background = roundedBg(if (idx == 0) Color.rgb(15, 118, 110) else Color.rgb(51, 65, 85), 12)
+                setTextColor(Color.WHITE)
+                minHeight = dp(48)
+                setOnClickListener {
+                    tabButtons.forEachIndexed { i, bb ->
+                        bb.background = roundedBg(
+                            if (i == idx) Color.rgb(15, 118, 110) else Color.rgb(51, 65, 85),
+                            12
+                        )
+                    }
+                    tabControl.visibility = if (idx == 0) View.VISIBLE else View.GONE
+                    tabSmooth.visibility = if (idx == 1) View.VISIBLE else View.GONE
+                    tabMusic.visibility = if (idx == 2) View.VISIBLE else View.GONE
+                    tabBridge.visibility = if (idx == 3) View.VISIBLE else View.GONE
+                }
+            }
+            tabBar.addView(b)
+            tabButtons.add(b)
+        }
+        root.addView(tabBar)
+
+        // ---- Control tab ----
         scanButton = Button(this).apply {
             text = "Scan for BJ_LED_M"
             background = roundedBg(Color.rgb(37, 99, 235), 12)
@@ -365,10 +419,10 @@ class MainActivity : Activity() {
             minHeight = dp(52)
             setOnClickListener { if (scanning) stopScan() else startScan() }
         }
-        root.addView(scanButton)
+        tabControl.addView(scanButton)
 
         deviceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(deviceList)
+        tabControl.addView(deviceList)
 
         powerButton = Button(this).apply {
             text = "Power"
@@ -377,25 +431,25 @@ class MainActivity : Activity() {
             minHeight = dp(52)
             setOnClickListener { sendPower(!powerOn) }
         }
-        root.addView(powerButton)
+        tabControl.addView(powerButton)
         updatePowerButton()
 
         preview = View(this).apply {
             background = roundedBg(Color.BLACK, 16, Color.rgb(46, 52, 68))
         }
-        root.addView(preview, LinearLayout.LayoutParams(-1, dp(64)).apply { topMargin = dp(12) })
+        tabControl.addView(preview, LinearLayout.LayoutParams(-1, dp(64)).apply { topMargin = dp(12) })
 
         hexLabel = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.LTGRAY)
             setPadding(0, dp(6), 0, dp(6))
         }
-        root.addView(hexLabel)
+        tabControl.addView(hexLabel)
 
-        redSeek = addSlider(root, "Red", 255) { updatePreviewAndSend() }
-        greenSeek = addSlider(root, "Green", 0) { updatePreviewAndSend() }
-        blueSeek = addSlider(root, "Blue", 0) { updatePreviewAndSend() }
-        brightnessSeek = addSlider(root, "Brightness %", 100) { updatePreviewAndSend() }
+        redSeek = addSlider(tabControl, "Red", 255) { updatePreviewAndSend() }
+        greenSeek = addSlider(tabControl, "Green", 0) { updatePreviewAndSend() }
+        blueSeek = addSlider(tabControl, "Blue", 0) { updatePreviewAndSend() }
+        brightnessSeek = addSlider(tabControl, "Brightness %", 100) { updatePreviewAndSend() }
         (brightnessSeek.max as Int).let { brightnessSeek.max = 100 }
 
         val presetsLabel = TextView(this).apply {
@@ -405,7 +459,7 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             setPadding(0, dp(12), 0, dp(6))
         }
-        root.addView(presetsLabel)
+        tabControl.addView(presetsLabel)
 
         val presets = listOf(
             "Red" to Color.RED, "Orange" to Color.rgb(255, 128, 0),
@@ -418,7 +472,7 @@ class MainActivity : Activity() {
         presets.forEachIndexed { index, (name, color) ->
             if (index % 4 == 0) {
                 row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                root.addView(row)
+                tabControl.addView(row)
             }
             val btn = Button(this).apply {
                 text = name
@@ -445,7 +499,7 @@ class MainActivity : Activity() {
             setOnClickListener { toggleStrobe() }
             setPadding(0, dp(8), 0, 0)
         }
-        root.addView(strobeButton)
+        tabControl.addView(strobeButton)
 
         nightlightButton = Button(this).apply {
             text = "Nightlight: Off (blue, 1%)"
@@ -454,10 +508,11 @@ class MainActivity : Activity() {
             minHeight = dp(52)
             setOnClickListener { setNightlight(!nightlightOn) }
         }
-        root.addView(nightlightButton)
+        tabControl.addView(nightlightButton)
         nightlightOn = getSharedPreferences("bjled", MODE_PRIVATE).getBoolean("nightlight", false)
         updateNightlightButton()
 
+        // ---- Smoothness tab ----
         val labLabel = TextView(this).apply {
             text = "Smoothness + Music Lab"
             textSize = 17f
@@ -465,10 +520,10 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             setPadding(0, dp(16), 0, dp(6))
         }
-        root.addView(labLabel)
+        tabSmooth.addView(labLabel)
 
         val fpsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        root.addView(fpsRow)
+        tabSmooth.addView(fpsRow)
         listOf(10, 20, 30, 60).forEach { fps ->
             val b = Button(this).apply {
                 text = "$fps fps"
@@ -490,31 +545,38 @@ class MainActivity : Activity() {
             minHeight = dp(52)
             setOnClickListener { toggleSmooth() }
         }
-        root.addView(smoothButton)
+        tabSmooth.addView(smoothButton)
 
         smoothStats = TextView(this).apply {
             text = "Smooth test idle. Pick fps, tap Smooth Rainbow, watch the strip gradient."
             textSize = 13f
             setTextColor(Color.LTGRAY)
         }
-        root.addView(smoothStats)
+        tabSmooth.addView(smoothStats)
 
-        sensitivitySeek = addSlider(root, "Music Sensitivity %", 100) {
+        // ---- Music tab ----
+        sensitivitySeek = addSlider(tabMusic, "Music Sensitivity %", 100) {
             // value read live by the music thread via the seek bar itself
         }
 
-        musicModeButton = Button(this).apply {
-            text = "Music Mode: $musicMode"
-            background = roundedBg(Color.rgb(51, 65, 85), 12)
-            setTextColor(Color.WHITE)
-            minHeight = dp(48)
-            setOnClickListener {
-                val idx = musicModes.indexOf(musicMode)
-                musicMode = musicModes[(idx + 1) % musicModes.size]
-                text = "Music Mode: $musicMode"
+        // Mode tabs (Band RGB / Pulse / Rainbow Beat)
+        val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tabMusic.addView(modeRow)
+        modeTabButtons.clear()
+        musicModes.forEachIndexed { idx, m ->
+            val b = Button(this).apply {
+                text = m
+                val selected = (musicMode == m)
+                background = roundedBg(if (selected) Color.rgb(15, 118, 110) else Color.rgb(51, 65, 85), 12)
+                setTextColor(Color.WHITE)
+                setOnClickListener { musicMode = m; updateModeTabs() }
             }
+            modeRow.addView(b, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            })
+            modeTabButtons.add(b)
         }
-        root.addView(musicModeButton)
+        updateModeTabs()
 
         musicButton = Button(this).apply {
             text = "Phone Audio: Off"
@@ -523,15 +585,16 @@ class MainActivity : Activity() {
             minHeight = dp(52)
             setOnClickListener { toggleMusic() }
         }
-        root.addView(musicButton)
+        tabMusic.addView(musicButton)
 
         musicStats = TextView(this).apply {
             text = "Phone audio mode: play music on the phone (system audio), then tap Phone Audio to start"
             textSize = 13f
             setTextColor(Color.LTGRAY)
         }
-        root.addView(musicStats)
+        tabMusic.addView(musicStats)
 
+        // ---- Bridge tab ----
         val bridgeLabel = TextView(this).apply {
             text = "PC Bridge (live control from PC)"
             textSize = 17f
@@ -539,7 +602,7 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             setPadding(0, dp(16), 0, dp(6))
         }
-        root.addView(bridgeLabel)
+        tabBridge.addView(bridgeLabel)
 
         bridgeUrlEdit = EditText(this).apply {
             setText(
@@ -549,7 +612,7 @@ class MainActivity : Activity() {
             setSingleLine(true)
             textSize = 14f
         }
-        root.addView(bridgeUrlEdit)
+        tabBridge.addView(bridgeUrlEdit)
 
         val saveBridge = Button(this).apply {
             text = "Save Bridge URL"
@@ -563,7 +626,7 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "Bridge URL saved", Toast.LENGTH_SHORT).show()
             }
         }
-        root.addView(saveBridge)
+        tabBridge.addView(saveBridge)
 
         bridgeStatus = TextView(this).apply {
             text = "Bridge: starting…"
@@ -571,7 +634,7 @@ class MainActivity : Activity() {
             setTextColor(Color.LTGRAY)
             setPadding(0, dp(6), 0, 0)
         }
-        root.addView(bridgeStatus)
+        tabBridge.addView(bridgeStatus)
 
         updateButton = Button(this).apply {
             text = "Check for app update"
@@ -580,25 +643,11 @@ class MainActivity : Activity() {
             minHeight = dp(48)
             setOnClickListener { Thread { checkForUpdate(manual = true) }.start() }
         }
-        root.addView(updateButton)
-
-        val hint = TextView(this).apply {
-            text = "Phone must be within Bluetooth range of the strip. Keep this app in the foreground while using strobe."
-            textSize = 12f
-            setTextColor(Color.GRAY)
-            setPadding(0, dp(12), 0, 0)
-        }
-        root.addView(hint)
+        tabBridge.addView(updateButton)
 
         updatePreviewAndSend(force = false)
 
-        val scroll = ScrollView(this)
-        scroll.addView(root)
-        scroll.background = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.rgb(20, 24, 36), Color.rgb(10, 12, 18))
-        )
-        setContentView(scroll)
+        setContentView(root)
     }
 
     private fun addSlider(
@@ -650,6 +699,17 @@ class MainActivity : Activity() {
             else -> "Connection: ○ Disconnected"
         }
         if (::connBadge.isInitialized) connBadge.text = text
+    }
+
+    private fun updateModeTabs() {
+        val idx = musicModes.indexOf(musicMode).coerceIn(0, musicModes.size - 1)
+        modeTabButtons.forEachIndexed { i, b ->
+            b.text = musicModes[i]
+            b.background = roundedBg(
+                if (i == idx) Color.rgb(15, 118, 110) else Color.rgb(51, 65, 85),
+                12
+            )
+        }
     }
 
     private fun saveLastDevice(address: String) {
@@ -1347,7 +1407,7 @@ class MainActivity : Activity() {
                         val mode = cmd.optString("mode", "")
                         if (mode in musicModes) {
                             musicMode = mode
-                            musicModeButton.text = "Music Mode: $musicMode"
+                            updateModeTabs()
                         }
                         if (cmd.has("sensitivity")) {
                             sensitivitySeek.progress = cmd.optInt("sensitivity", 100)
