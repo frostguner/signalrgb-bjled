@@ -54,7 +54,7 @@ async def main():
             print("  power-on packets sent", flush=True)
             await client.write_gatt_char(
                 CONTROL_UUID,
-                packet(0x05, [0x02, R, G, B, 0x00, 0xFF, 0xAE, 0x54]),
+                packet(0x05, [0x02, R, G, B, 0x00]),
                 response=False,
             )
             print(f"  colour packet sent: RGB({R},{G},{B})", flush=True)

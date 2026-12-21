@@ -376,7 +376,7 @@ class BLEManager:
             client = await self._ensure_connected(address)
             try:
                 if self._kind(address) == "govee":
-                    # H6139-confirmed format: 33 05 02 R G B 00 FF AE 54 + pad + XOR
+                    # H6139 legacy format: 33 05 02 R G B 00 <white RGB=0> + pad + XOR
                     if address not in self.powered:
                         await self._write_char(
                             client,
@@ -384,8 +384,13 @@ class BLEManager:
                             self._govee_packet(0x01, [0x01]),
                         )
                         self.powered.add(address)
+                    # Legacy layout: 33 05 02 R G B <flag> <white RGB>.
+                    # The white triplet must stay zeroed: with a non-zero
+                    # tail (e.g. FF AE 54 from app captures) an all-zero
+                    # RGB ("black"/no signal) falls back to that white
+                    # reference and only dims instead of going black.
                     packet = self._govee_packet(
-                        0x05, [0x02, r, g, b, 0x00, 0xFF, 0xAE, 0x54]
+                        0x05, [0x02, r, g, b, 0x00]
                     )
                     await self._write_char(client, GOVEE_CHAR_UUID, packet)
                 else:
