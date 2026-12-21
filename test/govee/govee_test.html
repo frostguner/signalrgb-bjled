@@ -60,6 +60,12 @@ pre { background:#111; color:#eee; padding:12px; overflow:auto; }
   </div>
 
   <div>
+    <label>Strobe BPM <input id="strobeBpm" type="number" value="175" min="30" max="300" style="width:70px;"></label>
+    <button id="bStrobe" style="font-weight:800;">Start strobe (white/black)</button>
+    <span id="strobeState">strobe off</span>
+  </div>
+
+  <div>
     <label>What did the light actually do?
       <select id="observeSelect">
         <option>Black / off</option>
@@ -281,6 +287,34 @@ $("bRunSeq").onclick = async () => {
   blog("Sequence: black sent. Now choose what the light did and click Record observation.");
   $("observeSelect").focus();
   $("bRunSeq").disabled = false;
+};
+
+let strobeRunning = false;
+$("bStrobe").onclick = async () => {
+  if (strobeRunning) {
+    strobeRunning = false;
+    $("bStrobe").textContent = "Start strobe (white/black)";
+    $("strobeState").textContent = "stopping...";
+    blog("Strobe STOP requested");
+    await powerCmd(false);
+    $("strobeState").textContent = "strobe off";
+    blog("Strobe stopped (light powered off)");
+    return;
+  }
+  const bpm = Math.max(30, Math.min(300, parseInt($("strobeBpm").value) || 175));
+  const halfMs = Math.round(30000 / bpm); // white half-period, black half-period
+  strobeRunning = true;
+  $("bStrobe").textContent = "Stop strobe";
+  $("strobeState").textContent = "strobing white/black at " + bpm + " BPM (" + halfMs + "ms per half-cycle)";
+  blog("Strobe START white/black at " + bpm + " BPM, half-cycle " + halfMs + "ms");
+  await powerCmd(true);
+  let white = true;
+  while (strobeRunning) {
+    if (white) await colorCmd(255, 255, 255, "Strobe WHITE");
+    else await colorCmd(0, 0, 0, "Strobe BLACK");
+    white = !white;
+    await delay(halfMs);
+  }
 };
 
 $("bObserve").onclick = () => {
