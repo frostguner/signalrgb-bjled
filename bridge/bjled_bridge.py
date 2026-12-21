@@ -77,6 +77,7 @@ class BLEManager:
         } | set(FALLBACK_KINDS)
         self.hold = False
         self._supervisor_started = False
+        self._tune_tasks = set()
         self.thread = threading.Thread(
             target=self._run_loop, name="bjled-ble-loop", daemon=True
         )
@@ -287,10 +288,19 @@ class BLEManager:
         else:
             raise last_exc
         self.clients[address] = client
-        try:
-            await asyncio.wait_for(self._tune_connection(client, address), timeout=3)
-        except Exception as exc:
-            print(f"[bridge] {address} connection tuning unavailable: {exc}", flush=True)
+        # Tuning only logs negotiated parameters (no functional update is
+        # made), so never block the caller -- colour writes hold the
+        # shared BLE lock while connecting, and awaiting this stalls
+        # every device for up to 3s on each reconnect.
+        async def _tune_bg():
+            try:
+                await asyncio.wait_for(self._tune_connection(client, address), timeout=3)
+            except Exception as exc:
+                print(f"[bridge] {address} connection tuning unavailable: {exc}", flush=True)
+
+        tune_task = asyncio.create_task(_tune_bg())
+        self._tune_tasks.add(tune_task)
+        tune_task.add_done_callback(self._tune_tasks.discard)
         self.powered.discard(address)
         self.last_color.pop(address, None)
         self.last_write_ok.pop(address, None)
@@ -374,6 +384,7 @@ class BLEManager:
             idle = time.monotonic() - self.last_used.get(address, 0)
             if address in self.clients and idle > IDLE_DISCONNECT_SECONDS:
                 await self._drop(address)
+            write_started = time.monotonic()
             client = await self._ensure_connected(address)
             try:
                 if self._kind(address) == "govee" and max(key) <= 2:
@@ -415,6 +426,9 @@ class BLEManager:
             except Exception:
                 await self._drop(address)
                 raise
+            write_ms = (time.monotonic() - write_started) * 1000
+            if write_ms > 500:
+                print(f"[bridge] slow colour write {address} rgb={key} took {write_ms:.0f}ms", flush=True)
             self.last_used[address] = time.monotonic()
             self.last_write_ok[address] = time.monotonic()
             self.last_color[address] = key
