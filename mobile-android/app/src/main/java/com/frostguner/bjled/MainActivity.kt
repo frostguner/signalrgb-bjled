@@ -328,6 +328,15 @@ class MainActivity : Activity() {
         return d
     }
 
+    private fun cardBg(colorInt: Int, radiusDp: Int = 12, strokeColor: Int = Color.rgb(60, 66, 80)): GradientDrawable {
+        val d = GradientDrawable()
+        d.shape = GradientDrawable.RECTANGLE
+        d.cornerRadius = dp(radiusDp).toFloat()
+        d.setColor(colorInt)
+        d.setStroke(dp(1), strokeColor)
+        return d
+    }
+
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -346,7 +355,7 @@ class MainActivity : Activity() {
             text = "Not connected — scan for your strip"
             textSize = 15f
             setTextColor(Color.LTGRAY)
-            background = roundedBg(Color.rgb(35, 39, 51), 12)
+            background = cardBg(Color.rgb(28, 32, 42))
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         root.addView(statusText)
@@ -355,7 +364,8 @@ class MainActivity : Activity() {
             text = "Connection: ○ Disconnected"
             textSize = 14f
             setTextColor(Color.LTGRAY)
-            setPadding(0, dp(4), 0, dp(8))
+            background = cardBg(Color.rgb(28, 32, 42))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         root.addView(connBadge)
 
@@ -414,7 +424,7 @@ class MainActivity : Activity() {
         // ---- Control tab ----
         scanButton = Button(this).apply {
             text = "Scan for BJ_LED_M"
-            background = roundedBg(Color.rgb(37, 99, 235), 12)
+            background = roundedBg(Color.rgb(56, 189, 248), 12)
             setTextColor(Color.WHITE)
             minHeight = dp(52)
             setOnClickListener { if (scanning) stopScan() else startScan() }
@@ -426,7 +436,7 @@ class MainActivity : Activity() {
 
         powerButton = Button(this).apply {
             text = "Power"
-            background = roundedBg(Color.rgb(22, 101, 52), 12)
+            background = roundedBg(Color.rgb(56, 189, 248), 12)
             setTextColor(Color.WHITE)
             minHeight = dp(52)
             setOnClickListener { sendPower(!powerOn) }
@@ -435,7 +445,7 @@ class MainActivity : Activity() {
         updatePowerButton()
 
         preview = View(this).apply {
-            background = roundedBg(Color.BLACK, 16, Color.rgb(46, 52, 68))
+            background = roundedBg(Color.rgb(15, 20, 28), 16, Color.rgb(60, 66, 80))
         }
         tabControl.addView(preview, LinearLayout.LayoutParams(-1, dp(64)).apply { topMargin = dp(12) })
 
@@ -493,7 +503,7 @@ class MainActivity : Activity() {
 
         strobeButton = Button(this).apply {
             text = "Strobe: Off"
-            background = roundedBg(Color.rgb(124, 58, 237), 12)
+            background = roundedBg(Color.rgb(56, 189, 248), 12)
             setTextColor(Color.WHITE)
             minHeight = dp(52)
             setOnClickListener { toggleStrobe() }
@@ -503,7 +513,7 @@ class MainActivity : Activity() {
 
         nightlightButton = Button(this).apply {
             text = "Nightlight: Off (blue, 1%)"
-            background = roundedBg(Color.rgb(29, 78, 216), 12)
+            background = roundedBg(Color.rgb(56, 189, 248), 12)
             setTextColor(Color.WHITE)
             minHeight = dp(52)
             setOnClickListener { setNightlight(!nightlightOn) }
@@ -540,7 +550,7 @@ class MainActivity : Activity() {
 
         smoothButton = Button(this).apply {
             text = "Smooth Rainbow: Off"
-            background = roundedBg(Color.rgb(109, 40, 217), 12)
+            background = roundedBg(Color.rgb(56, 189, 248), 12)
             setTextColor(Color.WHITE)
             minHeight = dp(52)
             setOnClickListener { toggleSmooth() }
@@ -580,7 +590,7 @@ class MainActivity : Activity() {
 
         musicButton = Button(this).apply {
             text = "Phone Audio: Off"
-            background = roundedBg(Color.rgb(180, 83, 9), 12)
+            background = roundedBg(Color.rgb(56, 189, 248), 12)
             setTextColor(Color.WHITE)
             minHeight = dp(52)
             setOnClickListener { toggleMusic() }
@@ -604,6 +614,14 @@ class MainActivity : Activity() {
         }
         tabBridge.addView(bridgeLabel)
 
+        // Group the bridge controls in a card so they are not a flat stack.
+        val bridgeCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg(Color.rgb(28, 32, 42))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        tabBridge.addView(bridgeCard)
+
         bridgeUrlEdit = EditText(this).apply {
             setText(
                 getSharedPreferences("bjled", MODE_PRIVATE)
@@ -611,12 +629,14 @@ class MainActivity : Activity() {
             )
             setSingleLine(true)
             textSize = 14f
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = cardBg(Color.rgb(24, 28, 36), 12, Color.rgb(60, 66, 80))
         }
-        tabBridge.addView(bridgeUrlEdit)
+        bridgeCard.addView(bridgeUrlEdit)
 
         val saveBridge = Button(this).apply {
             text = "Save Bridge URL"
-            background = roundedBg(Color.rgb(55, 65, 81), 12)
+            background = roundedBg(Color.rgb(56, 189, 248), 12)
             setTextColor(Color.WHITE)
             minHeight = dp(48)
             setOnClickListener {
@@ -626,7 +646,7 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "Bridge URL saved", Toast.LENGTH_SHORT).show()
             }
         }
-        tabBridge.addView(saveBridge)
+        bridgeCard.addView(saveBridge)
 
         bridgeStatus = TextView(this).apply {
             text = "Bridge: starting…"
@@ -634,16 +654,16 @@ class MainActivity : Activity() {
             setTextColor(Color.LTGRAY)
             setPadding(0, dp(6), 0, 0)
         }
-        tabBridge.addView(bridgeStatus)
+        bridgeCard.addView(bridgeStatus)
 
         updateButton = Button(this).apply {
             text = "Check for app update"
-            background = roundedBg(Color.rgb(15, 118, 110), 12)
+            background = roundedBg(Color.rgb(56, 189, 248), 12)
             setTextColor(Color.WHITE)
             minHeight = dp(48)
             setOnClickListener { Thread { checkForUpdate(manual = true) }.start() }
         }
-        tabBridge.addView(updateButton)
+        bridgeCard.addView(updateButton)
 
         updatePreviewAndSend(force = false)
 
