@@ -59,7 +59,9 @@ class BLEManager:
 
     def __init__(self):
         self.loop = asyncio.new_event_loop()
-        self.lock = asyncio.Lock()  # only used inside loop thread
+        # Per-device locks (created lazily in the loop thread): one
+        # strip's slow reconnect/write must not block writes to others.
+        self._locks = {}
         self.clients = {}  # address -> BleakClient
         self.last_used = {}  # address -> monotonic time
         self.last_color = {}  # address -> (r, g, b)
@@ -136,6 +138,13 @@ class BLEManager:
         buf[19] = chk
         return bytes(buf)
 
+    def _lock_for(self, address):
+        lock = self._locks.get(address)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[address] = lock
+        return lock
+
     @staticmethod
     async def _write_char(client, uuid, data):
         # A write to a dead-but-not-yet-dropped link can hang indefinitely;
@@ -145,7 +154,7 @@ class BLEManager:
         )
 
     async def _send_packets(self, address, packets):
-        async with self.lock:
+        async with self._lock_for(address):
             # These controllers silently stop responding on very long-lived
             # connections, so reconnect after a long idle gap.
             idle = time.monotonic() - self.last_used.get(address, 0)
@@ -378,7 +387,7 @@ class BLEManager:
         gen = self._color_gen.get(address, 0) + 1
         self._color_gen[address] = gen
         govee_power_off = False
-        async with self.lock:
+        async with self._lock_for(address):
             if gen != self._color_gen.get(address, 0):
                 return {"superseded": True}
             idle = time.monotonic() - self.last_used.get(address, 0)
@@ -435,11 +444,12 @@ class BLEManager:
         return {"deduped": False, **({"powerOff": True} if govee_power_off else {})}
 
     async def disconnect(self, address=None):
-        async with self.lock:
-            if address:
+        if address:
+            async with self._lock_for(address):
                 await self._drop(address)
-            else:
-                for addr in list(self.clients):
+        else:
+            for addr in list(self.clients):
+                async with self._lock_for(addr):
                     await self._drop(addr)
 
     def connected_addresses(self):
