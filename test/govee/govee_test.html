@@ -22,6 +22,7 @@ pre { background:#111; color:#eee; padding:12px; overflow:auto; }
 <div class="tabs" role="tablist">
   <button id="tab-addon" role="tab" aria-selected="true" onclick="showTab('addon')">SignalRGB add-on (mock UDP)</button>
   <button id="tab-bridge" role="tab" aria-selected="false" onclick="showTab('bridge')">Govee via bridge (BLE)</button>
+  <button id="tab-monitor" role="tab" aria-selected="false" onclick="showTab('monitor')">BJ_LED connection monitor</button>
 </div>
 
 <section id="panel-addon">
@@ -80,6 +81,29 @@ pre { background:#111; color:#eee; padding:12px; overflow:auto; }
 
   <pre id="conclusion">No observation recorded yet.</pre>
   <pre id="bridgeLog">bridge log ready</pre>
+</section>
+
+<section id="panel-monitor" hidden>
+  <h2>BJ_LED constant-connection monitor</h2>
+  <p>Polls the bridge <code>/health</code> endpoint and watches <code>write_age_s</code> (seconds since the last successful BLE write). A “freeze” shows up here as write-age climbing for a second or more while the device stays listed as connected, then resetting when writes resume. Passive mode only observes (e.g. while SignalRGB drives the strip); drive mode sends real alternating dim-blue writes at 1 Hz so the write path is exercised even with SignalRGB paused.</p>
+
+  <div>
+    <label>BJ_LED address <input id="monAddr" value="02:24:05:15:CF:B5" size="22"></label>
+    <label>Poll every
+      <select id="monPollMs">
+        <option value="250" selected>250 ms</option>
+        <option value="500">500 ms</option>
+        <option value="1000">1 s</option>
+      </select>
+    </label>
+    <button id="bMonToggle" style="font-weight:800;">Start monitor</button>
+  </div>
+  <div>
+    <label><input type="checkbox" id="monDrive"> Drive test pattern: alternate dim blue (0,0,3)/(0,0,6) every 1 s — real BLE writes, overrides SignalRGB for this strip</label>
+  </div>
+
+  <pre id="monStats">monitor idle</pre>
+  <pre id="monLog">monitor log ready</pre>
 </section>
 <script type="module">
 // ---- output --------------------------------------------------------------
@@ -179,11 +203,15 @@ document.getElementById("out").textContent = out.join("\n");
 let bridgeHealthDone = false;
 function showTab(name){
   const addon = name === "addon";
+  const bridge = name === "bridge";
+  const monitor = name === "monitor";
   document.getElementById("panel-addon").hidden = !addon;
-  document.getElementById("panel-bridge").hidden = addon;
+  document.getElementById("panel-bridge").hidden = !bridge;
+  document.getElementById("panel-monitor").hidden = !monitor;
   document.getElementById("tab-addon").setAttribute("aria-selected", String(addon));
-  document.getElementById("tab-bridge").setAttribute("aria-selected", String(!addon));
-  if (!addon && !bridgeHealthDone) { bridgeHealthDone = true; health(); }
+  document.getElementById("tab-bridge").setAttribute("aria-selected", String(bridge));
+  document.getElementById("tab-monitor").setAttribute("aria-selected", String(monitor));
+  if (bridge && !bridgeHealthDone) { bridgeHealthDone = true; health(); }
 }
 
 // ---- bridge (BLE Govee) test ----------------------------------------------
@@ -342,6 +370,130 @@ $("bObserve").onclick = () => {
 };
 
 blog("Bridge tab ready. Bridge: " + bridgeBase() + "  default Govee address: " + addr());
+</script>
+
+<script>
+// ---- BJ_LED constant-connection monitor ------------------------------------
+let monRunning = false;
+let monTimer = null;
+let monPolls = 0;
+let monWritesSeen = 0;
+let monFreezes = 0;
+let monMaxGapS = 0;
+let monPrevAge = null;
+let monStaleSince = null;
+let monDriveNext = 0;
+let monDriveBlue = false;
+
+function monLog(msg){
+  const el = document.getElementById("monLog");
+  el.textContent += new Date().toLocaleTimeString() + "  " + msg + "\n";
+  el.scrollTop = el.scrollHeight;
+}
+function monStatsText(extra){
+  return "polls: " + monPolls +
+    " | successful writes observed: " + monWritesSeen +
+    " | freeze episodes (>2s no write while connected): " + monFreezes +
+    " | max write gap: " + monMaxGapS.toFixed(1) + "s" +
+    (extra ? "\n" + extra : "");
+}
+
+async function monPollOnce(){
+  const started = performance.now();
+  const target = document.getElementById("monAddr").value.trim().toUpperCase();
+  let health;
+  try {
+    const r = await fetch(bridgeBase() + "/health");
+    health = await r.json();
+  } catch (e) {
+    monLog("POLL ERROR bridge unreachable: " + e);
+    document.getElementById("monStats").textContent = monStatsText("bridge unreachable (" + e + ")");
+    return;
+  }
+  const ms = Math.round(performance.now() - started);
+  monPolls++;
+  const connected = (health.connected || []).includes(target);
+  const age = (health.write_age_s || {})[target];
+  const lastColor = (health.last_color || {})[target];
+
+  if (!connected) {
+    if (monPrevAge !== null) monLog(target + " NOT in connected list (was write_age=" + monPrevAge + "s) — link dropped or never held");
+    monPrevAge = null; monStaleSince = null;
+    document.getElementById("monStats").textContent = monStatsText(target + " not connected | poll latency " + ms + "ms");
+    return;
+  }
+
+  if (age === null || age === undefined) {
+    document.getElementById("monStats").textContent = monStatsText(target + " connected but no successful write yet | poll latency " + ms + "ms");
+    await monDriveStep(target);
+    return;
+  }
+
+  // A successful write happened between polls when write-age drops.
+  if (monPrevAge !== null && age < monPrevAge - 0.05) {
+    monWritesSeen++;
+    if (monStaleSince !== null) {
+      const freezeS = monPrevAge;
+      monFreezes++;
+      monLog("FREEZE END: writes resumed after ~" + freezeS.toFixed(1) + "s gap (write_age reset to " + age.toFixed(1) + "s, last_color=" + JSON.stringify(lastColor) + ")");
+      monStaleSince = null;
+    } else if (monPrevAge > 1) {
+      monLog("write gap ~" + monPrevAge.toFixed(1) + "s ended (write_age reset to " + age.toFixed(1) + "s)");
+    }
+  }
+  if (age > monMaxGapS) monMaxGapS = age;
+  if (age > 2 && monStaleSince === null) {
+    monStaleSince = Date.now();
+    monLog("FREEZE START: connected but no successful write for " + age.toFixed(1) + "s (poll latency " + ms + "ms, last_color=" + JSON.stringify(lastColor) + ")");
+  }
+  monPrevAge = age;
+
+  document.getElementById("monStats").textContent = monStatsText(
+    target + " CONNECTED | write_age " + age.toFixed(1) + "s | last_color " + JSON.stringify(lastColor) +
+    " | poll latency " + ms + "ms" + (monStaleSince ? " | IN FREEZE since " + new Date(monStaleSince).toLocaleTimeString() : ""));
+
+  await monDriveStep(target);
+}
+
+async function monDriveStep(target){
+  // Optional drive pattern: real alternating writes at ~1 Hz.
+  if (!document.getElementById("monDrive").checked || Date.now() < monDriveNext) return;
+  monDriveNext = Date.now() + 1000;
+  monDriveBlue = !monDriveBlue;
+  const b = monDriveBlue ? 6 : 3;
+  const t0 = performance.now();
+  try {
+    const r = await fetch(bridgeBase() + "/color", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ address: target, r: 0, g: 0, b }) });
+    const j = await r.json().catch(() => ({}));
+    monLog("DRIVE color (0,0," + b + ") -> HTTP " + r.status + " in " + Math.round(performance.now()-t0) + "ms " + JSON.stringify(j));
+  } catch (e) {
+    monLog("DRIVE ERROR (0,0," + b + "): " + e);
+  }
+}
+
+async function monLoop(){
+  if (!monRunning) return;
+  await monPollOnce();
+  if (!monRunning) return;
+  monTimer = setTimeout(monLoop, parseInt(document.getElementById("monPollMs").value) || 250);
+}
+
+document.getElementById("bMonToggle").onclick = () => {
+  if (monRunning) {
+    monRunning = false;
+    clearTimeout(monTimer);
+    document.getElementById("bMonToggle").textContent = "Start monitor";
+    monLog("Monitor STOPPED. " + monStatsText(""));
+    return;
+  }
+  monRunning = true;
+  monPolls = 0; monWritesSeen = 0; monFreezes = 0; monMaxGapS = 0; monPrevAge = null; monStaleSince = null;
+  document.getElementById("bMonToggle").textContent = "Stop monitor";
+  monLog("Monitor STARTED target=" + document.getElementById("monAddr").value.trim().toUpperCase() +
+    " poll=" + document.getElementById("monPollMs").value + "ms drive=" + document.getElementById("monDrive").checked +
+    ". Tip: pause SignalRGB's BJ_LED device for a clean drive test, or leave it running for passive observation.");
+  monLoop();
+};
 </script>
 </body>
 </html>
