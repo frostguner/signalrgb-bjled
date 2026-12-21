@@ -238,7 +238,10 @@ export function Render() {
     if (key === lastRGB) return;
     lastRGB = key;
 
-    if (r === 0 && g === 0 && b === 0) {
+    // Near-black counts as no signal: canvas averaging/rounding yields
+    // values like (0,1,1)/(1,1,1) for "no colour", which strips would
+    // otherwise render as a dim white glow. (0,0,3) nightlight is kept.
+    if (Math.max(r, g, b) <= 2) {
         sendPower(false);
         return;
     }

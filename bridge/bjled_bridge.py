@@ -376,11 +376,13 @@ class BLEManager:
                 await self._drop(address)
             client = await self._ensure_connected(address)
             try:
-                if self._kind(address) == "govee" and key == (0, 0, 0):
-                    # Black/no-signal on Govee BLE: an all-zero legacy
-                    # colour packet only dims (firmware falls back to a
-                    # white/reference state), so turn the light off for
-                    # real instead. Repeat: writes are unacknowledged.
+                if self._kind(address) == "govee" and max(key) <= 2:
+                    # Black/no-signal on Govee BLE: an all-zero (or
+                    # near-black, e.g. (0,1,1) from canvas averaging in
+                    # BJLED.js) legacy colour packet only dims (firmware
+                    # falls back to a white/reference state), so turn the
+                    # light off for real instead. Repeat: writes are
+                    # unacknowledged. Threshold 2 keeps (0,0,3) nightlight.
                     off = self._govee_packet(0x01, [0x00])
                     for _ in range(3):
                         await self._write_char(client, GOVEE_CHAR_UUID, off)
