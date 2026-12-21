@@ -367,6 +367,7 @@ class BLEManager:
         # wait for the BLE lock, this (now stale) request skips its write.
         gen = self._color_gen.get(address, 0) + 1
         self._color_gen[address] = gen
+        govee_power_off = False
         async with self.lock:
             if gen != self._color_gen.get(address, 0):
                 return {"superseded": True}
@@ -375,7 +376,17 @@ class BLEManager:
                 await self._drop(address)
             client = await self._ensure_connected(address)
             try:
-                if self._kind(address) == "govee":
+                if self._kind(address) == "govee" and key == (0, 0, 0):
+                    # Black/no-signal on Govee BLE: an all-zero legacy
+                    # colour packet only dims (firmware falls back to a
+                    # white/reference state), so turn the light off for
+                    # real instead. Repeat: writes are unacknowledged.
+                    off = self._govee_packet(0x01, [0x00])
+                    for _ in range(3):
+                        await self._write_char(client, GOVEE_CHAR_UUID, off)
+                    self.powered.discard(address)
+                    govee_power_off = True
+                elif self._kind(address) == "govee":
                     # H6139 legacy format: 33 05 02 R G B 00 <white RGB=0> + pad + XOR
                     if address not in self.powered:
                         await self._write_char(
@@ -405,7 +416,7 @@ class BLEManager:
             self.last_used[address] = time.monotonic()
             self.last_write_ok[address] = time.monotonic()
             self.last_color[address] = key
-        return {"deduped": False}
+        return {"deduped": False, **({"powerOff": True} if govee_power_off else {})}
 
     async def disconnect(self, address=None):
         async with self.lock:
