@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Govee add-on web test</title>
+<script type="importmap">
+{"imports":{"@SignalRGB/udp":"./udp-shim.js"}}
+</script>
+</head>
+<body>
+<pre id="out">running...</pre>
+<script type="module">
+// ---- output --------------------------------------------------------------
+const out = [];
+function log(s){ out.push(s); }
+
+function hexToRgb(hex){ const n = parseInt(String(hex).replace("#",""),16); return [(n>>16)&255,(n>>8)&255,n&255]; }
+function parseColor(c){
+  if (typeof c === "string") return hexToRgb(c);
+  if (Array.isArray(c)) return c.slice(0,3);
+  return [c.r, c.g, c.b];
+}
+
+// ---- mutable channel colour data (flat RGB array) ----------------------
+let channelData = [];   // [] means "no signal" for this test
+
+function makeChannel(name, ledCount){
+  return {
+    LedCount: () => ledCount,
+    SetLedLimit: () => {},
+    shouldPulseColors: () => false,
+    getColors: () => channelData.slice(),
+  };
+}
+
+// ---- mock device API ----------------------------------------------------
+const channels = {};
+const device = {
+  addFeature: (f) => { if (f === "base64") window.base64 = { Encode: (arr) => btoa(String.fromCharCode.apply(null, arr)) }; },
+  setName: () => {},
+  setImageFromUrl: () => {},
+  addChannel: (name, count) => { channels[name] = makeChannel(name, count); },
+  channel: (name) => channels[name] || null,
+  SetLedLimit: () => {},
+  createColorArray: (color, count) => {
+    const rgb = parseColor(color);
+    const arr = [];
+    for (let i = 0; i < count; i++) arr.push(rgb[0], rgb[1], rgb[2]);
+    return arr;
+  },
+  pause: () => {},
+  log: (m) => log("device.log: " + m),
+};
+
+// globals the add-on expects
+window.LightingMode = "Canvas";
+window.forcedColor = "0099ff";
+window.protocolSelect = "Auto";
+window.blendSegments = "Off";
+window.shutdownColor = "#000000";
+window.TurnOffOnShutdown = false;
+window.device = device;
+window.controller = { sku: "UNKNOWN-SKU", ip: "127.0.0.1", deviceImage: "http://x/y.png", supportDreamView: false, supportRazer: false };
+
+// make sure the udp shim has run (it sets this)
+window.__udpPackets = window.__udpPackets || [];
+
+// ---- load the patched add-on (repo root Govee.js) ----------------------
+const govee = await import("../../Govee.js");
+
+// Initialize registers channel "Channel 1" with UnknownSkuLedCount (120) LEDs.
+await govee.Initialize();
+// a few render ticks
+for (let i = 0; i < 3; i++) govee.Render();
+
+function colorwcColors(){
+  const res = [];
+  for (const p of (window.__udpPackets || [])) {
+    try {
+      const j = JSON.parse(p);
+      if (j.msg && j.msg.cmd === "colorwc") res.push(j.msg.data.color);
+    } catch (e) { /* not JSON */ }
+  }
+  return res;
+}
+
+// Test 1: no signal -> black (000000)
+const c1 = colorwcColors();
+const t1 = c1.length > 0 && c1.every(c => c.r === 0 && c.g === 0 && c.b === 0);
+
+// Test 2: signal -> passes through (255,0,0)
+channelData = [255, 0, 0];
+govee.Render();
+const c2 = colorwcColors();
+const last2 = c2.length ? c2[c2.length - 1] : null;
+const t2 = last2 && last2.r === 255 && last2.g === 0 && last2.b === 0;
+
+log("colorwc colors (no signal): " + JSON.stringify(c1));
+log("last colorwc (signal): " + JSON.stringify(last2));
+log("TEST1 no-signal renders black (000000): " + (t1 ? "PASS" : "FAIL"));
+log("TEST2 signal color passes through (255,0,0): " + (t2 ? "PASS" : "FAIL"));
+document.getElementById("out").textContent = out.join("\n");
+</script>
+</body>
+</html>
