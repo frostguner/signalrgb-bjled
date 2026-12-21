@@ -6,9 +6,75 @@
 <script type="importmap">
 {"imports":{"@SignalRGB/udp":"./udp-shim.js"}}
 </script>
+<style>
+body { font-family: system-ui, sans-serif; margin: 16px; }
+.tabs { display:flex; gap:8px; margin: 0 0 12px; }
+.tabs button { padding:8px 14px; border-radius:8px; border:1px solid #888; background:#eee; cursor:pointer; font-weight:700; }
+.tabs button[aria-selected="true"] { background:#222; color:#fff; }
+button { margin:2px; padding:7px 10px; cursor:pointer; }
+input, select { margin:2px; padding:6px; }
+pre { background:#111; color:#eee; padding:12px; overflow:auto; }
+#bridgeLog { height:260px; }
+#conclusion { background:#eef6ff; color:#111; }
+</style>
 </head>
 <body>
+<div class="tabs" role="tablist">
+  <button id="tab-addon" role="tab" aria-selected="true" onclick="showTab('addon')">SignalRGB add-on (mock UDP)</button>
+  <button id="tab-bridge" role="tab" aria-selected="false" onclick="showTab('bridge')">Govee via bridge (BLE)</button>
+</div>
+
+<section id="panel-addon">
 <pre id="out">running...</pre>
+</section>
+
+<section id="panel-bridge" hidden>
+  <h2>Govee light test via BJLED bridge (BLE)</h2>
+  <p>This tab sends commands to the local bridge at <code>127.0.0.1:8765</code>, which talks BLE to the Govee light. Use the sequence to separate three cases: bridge never wrote the black packet, bridge wrote RGB 0,0,0 but the device showed white, or bridge black works (so any white in SignalRGB comes from upstream of the bridge).</p>
+
+  <div>
+    <label>Bridge URL <input id="bridgeUrl" value="http://127.0.0.1:8765" size="24"></label>
+    <label>Govee address <input id="goveeAddr" value="A4:C1:38:58:3E:FC" size="22"></label>
+    <label>Discovered <select id="deviceSelect"><option value="">Run scan first</option></select></label>
+  </div>
+
+  <div>
+    <button id="bHealth">Health</button>
+    <button id="bScan">Scan Govee devices (12s)</button>
+    <button id="bDisconnect">Disconnect (force next write)</button>
+  </div>
+
+  <div>
+    <button id="bPowerOn">Power ON</button>
+    <button id="bPowerOff">Power OFF</button>
+    <button id="bRed">Red baseline</button>
+    <button id="bWhite">White baseline</button>
+    <button id="bBlack">Black RGB 0,0,0</button>
+    <button id="bBlackForce">Black forced (disconnect first)</button>
+    <input type="color" id="customColor" value="#ff0000">
+    <button id="bCustom">Send picked colour</button>
+  </div>
+
+  <div>
+    <button id="bRunSeq" style="font-weight:800;">Run no-signal sequence: ON → White → Black</button>
+  </div>
+
+  <div>
+    <label>What did the light actually do?
+      <select id="observeSelect">
+        <option>Black / off</option>
+        <option>White</option>
+        <option>Stayed on previous colour</option>
+        <option>Flickered then white</option>
+        <option>No visible change</option>
+      </select>
+    </label>
+    <button id="bObserve">Record observation</button>
+  </div>
+
+  <pre id="conclusion">No observation recorded yet.</pre>
+  <pre id="bridgeLog">bridge log ready</pre>
+</section>
 <script type="module">
 // ---- output --------------------------------------------------------------
 const out = [];
@@ -100,6 +166,148 @@ log("last colorwc (signal): " + JSON.stringify(last2));
 log("TEST1 no-signal renders black (000000): " + (t1 ? "PASS" : "FAIL"));
 log("TEST2 signal color passes through (255,0,0): " + (t2 ? "PASS" : "FAIL"));
 document.getElementById("out").textContent = out.join("\n");
+</script>
+
+<script>
+// ---- tabs ------------------------------------------------------------------
+let bridgeHealthDone = false;
+function showTab(name){
+  const addon = name === "addon";
+  document.getElementById("panel-addon").hidden = !addon;
+  document.getElementById("panel-bridge").hidden = addon;
+  document.getElementById("tab-addon").setAttribute("aria-selected", String(addon));
+  document.getElementById("tab-bridge").setAttribute("aria-selected", String(!addon));
+  if (!addon && !bridgeHealthDone) { bridgeHealthDone = true; health(); }
+}
+
+// ---- bridge (BLE Govee) test ----------------------------------------------
+const $ = id => document.getElementById(id);
+let lastAction = null;
+let lastResult = null;
+
+function bridgeBase(){ return $("bridgeUrl").value.trim().replace(/\/$/, ""); }
+function addr(){ return $("goveeAddr").value.trim().toUpperCase(); }
+function blog(msg){
+  const el = $("bridgeLog");
+  el.textContent += new Date().toLocaleTimeString() + "  " + msg + "\n";
+  el.scrollTop = el.scrollHeight;
+}
+function delay(ms){ return new Promise(r => setTimeout(r, ms)); }
+
+async function req(label, path, options){
+  const started = performance.now();
+  const url = bridgeBase() + path;
+  blog(label + " -> " + (options && options.method ? options.method + " " : "GET ") + url);
+  try {
+    const r = await fetch(url, options);
+    const ms = Math.round(performance.now() - started);
+    const text = await r.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch (e) {}
+    blog(label + " -> HTTP " + r.status + " in " + ms + "ms " + text);
+    lastResult = { label, status: r.status, ms, json, text };
+    return lastResult;
+  } catch (e) {
+    const ms = Math.round(performance.now() - started);
+    blog(label + " -> ERROR in " + ms + "ms " + e);
+    lastResult = { label, status: 0, ms, json: null, text: String(e), error: true };
+    return lastResult;
+  }
+}
+function postJson(label, path, body){
+  return req(label, path, { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body) });
+}
+
+async function health(){ return req("Health", "/health"); }
+
+async function scan(){
+  const res = await req("Scan devices", "/devices?timeout=12");
+  const sel = $("deviceSelect");
+  sel.innerHTML = "";
+  const devices = (res.json && Array.isArray(res.json)) ? res.json : [];
+  const govee = devices.filter(d => d.kind === "govee" || /ihoment_|govee_/i.test(d.name || ""));
+  const list = govee.length ? govee : devices;
+  if (!list.length) { sel.innerHTML = "<option value=''>No devices returned</option>"; blog("Scan: no devices in response"); return; }
+  for (const d of list) {
+    const opt = document.createElement("option");
+    opt.value = d.address;
+    opt.textContent = (d.name || "?") + " @ " + d.address + (d.kind ? " (" + d.kind + ")" : "") + (d.cached ? " cached" : "");
+    sel.appendChild(opt);
+  }
+  $("goveeAddr").value = list[0].address;
+  blog("Scan: selected Govee device " + list[0].address + " (" + (list[0].name || "") + ")");
+}
+$("deviceSelect").addEventListener("change", () => { if ($("deviceSelect").value) $("goveeAddr").value = $("deviceSelect").value; });
+
+async function powerCmd(on){
+  lastAction = { label: on ? "Power ON" : "Power OFF", address: addr(), on };
+  return postJson(lastAction.label, "/power", { address: addr(), on });
+}
+async function colorCmd(r, g, b, label, force){
+  lastAction = { label, address: addr(), rgb: [r, g, b] };
+  if (force) {
+    blog(label + ": disconnecting first so the bridge cannot dedupe this colour");
+    await postJson("Disconnect", "/disconnect", { address: addr() });
+    await delay(400);
+    lastAction = { label, address: addr(), rgb: [r, g, b] };
+  }
+  return postJson(label, "/color", { address: addr(), r, g, b });
+}
+function pickedRgb(){
+  const v = $("customColor").value;
+  return [parseInt(v.slice(1,3),16), parseInt(v.slice(3,5),16), parseInt(v.slice(5,7),16)];
+}
+
+$("bHealth").onclick = () => { health(); };
+$("bScan").onclick = () => { scan(); };
+$("bDisconnect").onclick = async () => { lastAction = { label: "Disconnect", address: addr() }; await postJson("Disconnect", "/disconnect", { address: addr() }); };
+$("bPowerOn").onclick = () => { powerCmd(true); };
+$("bPowerOff").onclick = () => { powerCmd(false); };
+$("bRed").onclick = () => { colorCmd(255, 0, 0, "Red baseline RGB(255,0,0)"); };
+$("bWhite").onclick = () => { colorCmd(255, 255, 255, "White baseline RGB(255,255,255)"); };
+$("bBlack").onclick = () => { colorCmd(0, 0, 0, "Black RGB(0,0,0)"); };
+$("bBlackForce").onclick = () => { colorCmd(0, 0, 0, "Black forced RGB(0,0,0)", true); };
+$("bCustom").onclick = () => { const c = pickedRgb(); colorCmd(c[0], c[1], c[2], "Custom RGB(" + c.join(",") + ")"); };
+
+$("bRunSeq").onclick = async () => {
+  $("bRunSeq").disabled = true;
+  blog("=== NO-SIGNAL SEQUENCE START (watch the light) ===");
+  await powerCmd(true);
+  await delay(600);
+  await colorCmd(255, 255, 255, "Sequence step 1: White baseline RGB(255,255,255)");
+  blog("Sequence: white baseline sent. Waiting, then sending black RGB(0,0,0) with no other change...");
+  await delay(1500);
+  await colorCmd(0, 0, 0, "Sequence step 2: Black RGB(0,0,0)");
+  blog("Sequence: black sent. Now choose what the light did and click Record observation.");
+  $("observeSelect").focus();
+  $("bRunSeq").disabled = false;
+};
+
+$("bObserve").onclick = () => {
+  const obs = $("observeSelect").value;
+  const act = lastAction ? lastAction.label : "(no command sent)";
+  blog("OBSERVED after " + act + ": " + obs);
+  let conclusion = "";
+  if (!lastResult || lastResult.error || lastResult.status === 0) {
+    conclusion = "Conclusion: the bridge command did not complete (see log). Fix bridge reachability/timeouts before blaming colour handling.";
+  } else if (lastResult.status !== 200) {
+    conclusion = "Conclusion: bridge returned HTTP " + lastResult.status + ". The black command did not successfully reach the light.";
+  } else if (lastResult.json && lastResult.json.deduped) {
+    conclusion = "Conclusion: bridge returned deduped=true, so black was NOT written to the BLE device. A repeated black/no-signal frame can be swallowed by the bridge dedupe; use Black forced, or fix dedupe/power-off handling for no-signal.";
+  } else if (lastResult.json && lastResult.json.superseded) {
+    conclusion = "Conclusion: bridge returned superseded=true. This black frame was skipped as stale; look at command rate/queueing instead of the colour packet.";
+  } else if (obs === "Black / off") {
+    conclusion = "Conclusion: the bridge DID write RGB(0,0,0) and the physical light went black/off. So the BLE packet is not the white source. If SignalRGB still shows white with no colour, the white is being produced upstream (add-on/host getColors, pulse colour, or an empty/white frame), not by this bridge path.";
+  } else if (obs === "White" || obs === "Flickered then white") {
+    conclusion = "Conclusion: the bridge wrote RGB(0,0,0) (HTTP 200, not deduped) but the device showed white. That points at the Govee BLE legacy colour handling: all-zero RGB is being treated as white/default by the device/firmware, so no-signal should use Power OFF (or a different packet) through the bridge instead of /color black.";
+  } else {
+    conclusion = "Conclusion: black was written (HTTP 200) but the light did not go black. Check whether the device ignored the colour packet (wrong sub-mode for this SKU), stayed in a scene/music mode, or needs a power/brightness packet before colour.";
+  }
+  $("conclusion").textContent = conclusion;
+  blog(conclusion);
+};
+
+blog("Bridge tab ready. Bridge: " + bridgeBase() + "  default Govee address: " + addr());
 </script>
 </body>
 </html>
