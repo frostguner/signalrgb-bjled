@@ -28,6 +28,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
+import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -136,6 +137,7 @@ class MainActivity : Activity() {
     private var audioRecord: AudioRecord? = null
     private var musicThread: Thread? = null
     private var playbackConfig: AudioPlaybackCaptureConfiguration? = null
+    private var mediaProjection: MediaProjection? = null
     private val modeTabButtons = mutableListOf<Button>()
 
     private lateinit var statusText: TextView
@@ -856,8 +858,11 @@ class MainActivity : Activity() {
                     val projection = pm.getMediaProjection(resultCode, data)
                     val config = AudioPlaybackCaptureConfiguration.Builder(projection)
                         .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
                         .build()
                     playbackConfig = config
+                    mediaProjection = projection
                     startMusicInternal()
                 } catch (e: Exception) {
                     setStatus("Audio capture setup failed: ${e.message}")
@@ -1084,21 +1089,31 @@ class MainActivity : Activity() {
         musicButton.text = "Phone Audio: On (tap to stop)"
         musicStats.text = "Listening… play system audio (phone audio) — play music on the phone"
         musicThread = Thread {
-            val sampleRate = 44100
             val bufSize = 1024
             val rec = try {
                 val config = playbackConfig
                     ?: throw Exception("phone audio capture config not ready")
-                val audioFormat = AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                    .build()
-                AudioRecord.Builder()
-                    .setAudioPlaybackCaptureConfig(config)
-                    .setAudioFormat(audioFormat)
-                    .setBufferSizeInBytes(bufSize * 2)
-                    .build()
+                // Different devices support different sample rates for
+                // playback capture; try the common ones until one works.
+                var built: AudioRecord? = null
+                for (rate in intArrayOf(44100, 16000, 8000)) {
+                    try {
+                        val audioFormat = AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(rate)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .build()
+                        built = AudioRecord.Builder()
+                            .setAudioPlaybackCaptureConfig(config)
+                            .setAudioFormat(audioFormat)
+                            .setBufferSizeInBytes(bufSize * 2)
+                            .build()
+                        break
+                    } catch (e: Exception) {
+                        // unsupported rate for this capture config; try next
+                    }
+                }
+                built
             } catch (e: Exception) {
                 null
             }
@@ -1193,6 +1208,13 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             // already stopped
         }
+        try {
+            mediaProjection?.stop()
+        } catch (e: Exception) {
+            // already stopped
+        }
+        mediaProjection = null
+        playbackConfig = null
         if (::musicButton.isInitialized) musicButton.text = "Phone Audio: Off"
         if (::musicStats.isInitialized) {
             musicStats.text = "Phone audio off. Bass/mid/treble were ${"%.2f".format(musicBass)}/${"%.2f".format(musicMid)}/${"%.2f".format(musicTreble)}"
