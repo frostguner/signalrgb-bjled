@@ -1,9 +1,13 @@
-# Start the BJ_LED BLE bridge when SignalRGB starts.
+# Start/stop the BJ_LED BLE bridge together with SignalRGB.
 #
 # Registered as the scheduled task "BJLED Bridge (SignalRGB)" at logon.
-# Waits until the SignalRGB service/app is running, then starts the
-# bridge (hold mode) if nothing is already listening on port 8765.
-# Safe to run repeatedly: exits immediately if the bridge is up.
+# Behaviour:
+#   - SignalRGB app running  -> bridge running (started if needed)
+#   - SignalRGB app closed   -> bridge stopped (only if this script
+#                               started it; a manually started bridge
+#                               is left alone)
+# Safe to run repeatedly: exits are handled by the task restarting it,
+# and a bridge that is already up is never duplicated.
 
 $ErrorActionPreference = 'SilentlyContinue'
 $BridgeScript = Join-Path $PSScriptRoot 'bjled_bridge.py'
@@ -12,28 +16,54 @@ function Test-BridgeListening {
     return [bool](Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue)
 }
 
-function Test-SignalRgbRunning {
-    if (Get-Process -Name 'SignalRgb' -ErrorAction SilentlyContinue) { return $true }
-    $svc = Get-Service -Name 'SignalRgb.Service' -ErrorAction SilentlyContinue
-    return ($svc -and $svc.Status -eq 'Running')
+function Test-SignalRgbAppRunning {
+    return [bool](Get-Process -Name 'SignalRgb' -ErrorAction SilentlyContinue)
 }
 
-# Wait for SignalRGB (service starts at boot, app whenever user opens it).
-while (-not (Test-SignalRgbRunning)) {
-    Start-Sleep -Seconds 5
+function Start-Bridge {
+    # Ensure bleak is available, mirroring run_bridge.bat.
+    python -c "import bleak" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        python -m pip install -r (Join-Path $PSScriptRoot 'requirements.txt')
+    }
+    return Start-Process -FilePath 'python' `
+        -ArgumentList "-u `"$BridgeScript`" --host 0.0.0.0 --hold" `
+        -WorkingDirectory $PSScriptRoot `
+        -WindowStyle Hidden `
+        -PassThru
 }
 
-if (Test-BridgeListening) {
-    exit 0
-}
+$bridgeProc = $null
 
-# Ensure bleak is available, mirroring run_bridge.bat.
-python -c "import bleak" 2>$null
-if ($LASTEXITCODE -ne 0) {
-    python -m pip install -r (Join-Path $PSScriptRoot 'requirements.txt')
-}
+while ($true) {
+    # Wait for the SignalRGB app.
+    while (-not (Test-SignalRgbAppRunning)) {
+        Start-Sleep -Seconds 5
+    }
 
-Start-Process -FilePath 'python' `
-    -ArgumentList @('-u', $BridgeScript, '--host', '0.0.0.0', '--hold') `
-    -WorkingDirectory $PSScriptRoot `
-    -WindowStyle Hidden
+    # SignalRGB is up: start the bridge unless one is already running.
+    if (-not (Test-BridgeListening)) {
+        $bridgeProc = Start-Bridge
+    } else {
+        $bridgeProc = $null  # pre-existing bridge: not ours to stop
+    }
+
+    # While SignalRGB runs, keep the bridge alive (restart if ours died).
+    while (Test-SignalRgbAppRunning) {
+        if ($bridgeProc -and $bridgeProc.HasExited) {
+            $bridgeProc = $null
+            if (-not (Test-BridgeListening)) {
+                $bridgeProc = Start-Bridge
+            }
+        }
+        Start-Sleep -Seconds 5
+    }
+
+    # SignalRGB app closed: stop the bridge if we started it.
+    if ($bridgeProc) {
+        Stop-Process -Id $bridgeProc.Id -Force -ErrorAction SilentlyContinue
+        $bridgeProc = $null
+    }
+
+    Start-Sleep -Seconds 2
+}
