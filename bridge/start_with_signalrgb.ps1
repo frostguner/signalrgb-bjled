@@ -11,6 +11,13 @@
 
 $ErrorActionPreference = 'SilentlyContinue'
 $BridgeScript = Join-Path $PSScriptRoot 'bjled_bridge.py'
+$SupLog = Join-Path $PSScriptRoot 'supervisor.log'
+
+function Write-SupLog($msg) {
+    try { Add-Content -Path $SupLog -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg" } catch {}
+}
+
+Write-SupLog "supervisor started (pid $PID)"
 
 function Test-BridgeListening {
     return [bool](Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue)
@@ -44,8 +51,10 @@ while ($true) {
     # SignalRGB is up: start the bridge unless one is already running.
     if (-not (Test-BridgeListening)) {
         $bridgeProc = Start-Bridge
+        Write-SupLog "SignalRGB running; bridge started pid $($bridgeProc.Id)"
     } else {
         $bridgeProc = $null  # pre-existing bridge: not ours to stop
+        Write-SupLog "SignalRGB running; bridge already listening (not managed)"
     }
 
     # While SignalRGB runs, keep the bridge alive (restart if ours died).
@@ -61,6 +70,7 @@ while ($true) {
 
     # SignalRGB app closed: stop the bridge if we started it.
     if ($bridgeProc) {
+        Write-SupLog "SignalRGB app gone; stopping bridge pid $($bridgeProc.Id)"
         Stop-Process -Id $bridgeProc.Id -Force -ErrorAction SilentlyContinue
         $bridgeProc = $null
     }
