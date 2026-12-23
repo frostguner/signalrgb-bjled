@@ -292,6 +292,7 @@ class BLEManager:
                         # lists a link that is already gone.
                         for addr, client in list(self.clients.items()):
                             if not client.is_connected:
+                                print(f"[bridge] supervisor pruned disconnected {addr}", flush=True)
                                 self.clients.pop(addr, None)
                                 self.powered.discard(addr)
                                 self.last_color.pop(addr, None)
@@ -307,14 +308,15 @@ class BLEManager:
                             ):
                                 await self._drop(addr)
                         # Keepalive for idle Govee links: resend the last
-                        # brightness byte every ~15s so the link does not
-                        # sleep/drop between colour updates.
+                        # brightness byte every ~5s. Must stay inside the
+                        # link supervision timeout (~9.6s for this device)
+                        # or the idle link times out before we ever fire.
                         for addr, client in list(self.clients.items()):
                             if (
                                 client.is_connected
                                 and self._kind(addr) == "govee"
                                 and addr in self._govee_bright
-                                and time.monotonic() - self.last_used.get(addr, 0) > 15
+                                and time.monotonic() - self.last_used.get(addr, 0) > 5
                             ):
                                 try:
                                     await self._send_packets(
@@ -471,15 +473,15 @@ class BLEManager:
         key = (r, g, b)
         if self.last_color.get(address) == key and address in self.powered:
             return {"deduped": True}
-        # Rate-limit Govee colour writes to ~17 Hz: this firmware drops
+        # Rate-limit Govee colour writes to ~20 Hz: this firmware drops
         # its BLE link under sustained high write rates, and the
         # reconnect stall then freezes the strip for seconds. Excess
         # frames are dropped latest-wins style; SignalRGB retries on
-        # its next frame. (10 Hz stable but choppy; 20 Hz still dropped
-        # occasionally; 25 Hz hit the breaking point.)
+        # its next frame. (10 Hz stable but choppy; 17 Hz still dropped
+        # on idle links; 25 Hz hit the breaking point.)
         if self._kind(address) == "govee":
             last_write = self.last_write_ok.get(address, 0)
-            if time.monotonic() - last_write < 0.059:
+            if time.monotonic() - last_write < 0.05:
                 return {"superseded": True, "rateLimited": True}
         # Latest-wins: if a newer colour for this strip arrives while we
         # wait for the BLE lock, this (now stale) request skips its write.
