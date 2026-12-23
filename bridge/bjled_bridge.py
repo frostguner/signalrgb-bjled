@@ -467,6 +467,15 @@ class BLEManager:
         key = (r, g, b)
         if self.last_color.get(address) == key and address in self.powered:
             return {"deduped": True}
+        # Rate-limit Govee colour writes to ~10 Hz: this firmware drops
+        # its BLE link under sustained high write rates, and the
+        # reconnect stall then freezes the strip for seconds. Excess
+        # frames are dropped latest-wins style; SignalRGB retries on
+        # its next frame.
+        if self._kind(address) == "govee":
+            last_write = self.last_write_ok.get(address, 0)
+            if time.monotonic() - last_write < 0.1:
+                return {"superseded": True, "rateLimited": True}
         # Latest-wins: if a newer colour for this strip arrives while we
         # wait for the BLE lock, this (now stale) request skips its write.
         gen = self._color_gen.get(address, 0) + 1
