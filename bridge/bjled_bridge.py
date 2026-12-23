@@ -280,7 +280,9 @@ class BLEManager:
 
         while True:
             try:
-                async with BleakScanner(on_advertisement):
+                # Passive scanning: active scan requests compete with
+                # connected Govee links and correlate with dropouts.
+                async with BleakScanner(on_advertisement, scanning_mode="passive"):
                     while True:
                         # Prune dead sessions immediately so status never
                         # lists a link that is already gone.
@@ -300,6 +302,23 @@ class BLEManager:
                                 > IDLE_DISCONNECT_SECONDS
                             ):
                                 await self._drop(addr)
+                        # Keepalive for idle Govee links: resend the last
+                        # brightness byte every ~15s so the link does not
+                        # sleep/drop between colour updates.
+                        for addr, client in list(self.clients.items()):
+                            if (
+                                client.is_connected
+                                and self._kind(addr) == "govee"
+                                and addr in self._govee_bright
+                                and time.monotonic() - self.last_used.get(addr, 0) > 15
+                            ):
+                                try:
+                                    await self._send_packets(
+                                        addr,
+                                        [(GOVEE_CHAR_UUID, self._govee_packet(0x04, [self._govee_bright[addr]]))],
+                                    )
+                                except Exception:
+                                    pass
                         try:
                             # Wakes instantly when an advertisement arrives;
                             # the short timeout only drives the idle checks.
@@ -464,7 +483,10 @@ class BLEManager:
             if address in self.clients and idle > IDLE_DISCONNECT_SECONDS:
                 await self._drop(address)
             write_started = time.monotonic()
-            client = await self._ensure_connected(address)
+            # Fail fast on reconnect (supervisor reconnects in the
+            # background on advertisement): a 4s connect attempt here
+            # freezes this strip for the whole stall.
+            client = await self._ensure_connected(address, timeout=2.0)
             try:
                 if self._kind(address) == "govee" and max(key) == 0:
                     # Black/no-signal on Govee BLE: near-zero RGB is
