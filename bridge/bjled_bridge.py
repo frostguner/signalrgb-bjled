@@ -568,11 +568,12 @@ class BLEManager:
                         )
                         self._govee_bright.pop(address, None)
                         self._govee_bright_at.pop(address, None)
-                    # Throttle brightness packets to ~4 Hz: sending one
+                    # Throttle brightness packets to ~10 Hz: sending one
                     # on every level change roughly doubles BLE write
-                    # load and correlates with Govee link drops.
+                    # load and correlates with Govee link drops; 4 Hz
+                    # stepped visibly during intensity animation.
                     if self._govee_bright.get(address) != bright_byte and (
-                        time.monotonic() - self._govee_bright_at.get(address, 0) >= 0.25
+                        time.monotonic() - self._govee_bright_at.get(address, 0) >= 0.1
                     ):
                         await self._write_char(client, GOVEE_CHAR_UUID, bright)
                         self._govee_bright[address] = bright_byte
