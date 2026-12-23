@@ -238,10 +238,11 @@ export function Render() {
     if (key === lastRGB) return;
     lastRGB = key;
 
-    // Near-black counts as no signal: canvas averaging/rounding yields
-    // values like (0,1,1)/(1,1,1) for "no colour", which strips would
-    // otherwise render as a dim white glow. (0,0,3) nightlight is kept.
-    if (Math.max(r, g, b) <= 2) {
+    // Only exact black is no-signal/off. Level 1 is the dimmest lit
+    // step (bridge sends it as minimum brightness), so the lowest
+    // intensities stay faintly lit and never seem off. (0,0,3)
+    // nightlight is unaffected.
+    if (r === 0 && g === 0 && b === 0) {
         sendPower(false);
         return;
     }
