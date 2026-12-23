@@ -47,7 +47,7 @@ GOVEE_CHAR_UUID = "00010203-0405-0607-0809-0a0b0c0d2b11"
 # Per-Govee colour/intensity calibration (bridge-side, BJ_LED unaffected):
 # blue renders hot vs BJ_LED teal, and Govee brightness runs high.
 GOVEE_BLUE_SCALE = 0.85
-GOVEE_BRIGHTNESS_SCALE = 0.85  # caps effective brightness at ~85%
+GOVEE_BRIGHTNESS_SCALE = 0.50  # user-tuned cap (50%): 0.75 still too bright vs BJ_LED
 IDLE_DISCONNECT_SECONDS = 120
 # Devices observed in scans before first stored with a kind, by address.
 FALLBACK_KINDS = {
