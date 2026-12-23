@@ -77,6 +77,7 @@ class BLEManager:
         self.powered = set()  # addresses already sent power-on on this connection
         self._govee_dimmed = set()  # legacy, unused (kept for state symmetry)
         self._govee_bright = {}  # address -> last brightness byte sent
+        self._govee_bright_at = {}  # address -> monotonic time brightness last sent
         self._dither_tasks = {}  # address -> asyncio.Task (sub-minimum intensity dithering)
         self.known = {}  # address -> device dict, persisted across restarts
         self._load_known()
@@ -440,6 +441,7 @@ class BLEManager:
         self.powered.discard(address)
         self._govee_dimmed.discard(address)
         self._govee_bright.pop(address, None)
+        self._govee_bright_at.pop(address, None)
         self.last_color.pop(address, None)
         self.last_used.pop(address, None)
         self.last_write_ok.pop(address, None)
@@ -463,6 +465,7 @@ class BLEManager:
         self._govee_dimmed.discard(address)
         if not on:
             self._govee_bright.pop(address, None)
+            self._govee_bright_at.pop(address, None)
         if on:
             self.powered.add(address)
         else:
@@ -518,6 +521,7 @@ class BLEManager:
                     self.powered.discard(address)
                     self._govee_dimmed.discard(address)
                     self._govee_bright.pop(address, None)
+                    self._govee_bright_at.pop(address, None)
                     govee_power_off = True
                 elif self._kind(address) == "govee":
                     # H6139 legacy format: 33 05 02 R G B 00 <white RGB=0> + pad + XOR.
@@ -563,9 +567,16 @@ class BLEManager:
                             self._govee_packet(0x14, [0x00]),
                         )
                         self._govee_bright.pop(address, None)
-                    if self._govee_bright.get(address) != bright_byte:
+                        self._govee_bright_at.pop(address, None)
+                    # Throttle brightness packets to ~4 Hz: sending one
+                    # on every level change roughly doubles BLE write
+                    # load and correlates with Govee link drops.
+                    if self._govee_bright.get(address) != bright_byte and (
+                        time.monotonic() - self._govee_bright_at.get(address, 0) >= 0.25
+                    ):
                         await self._write_char(client, GOVEE_CHAR_UUID, bright)
                         self._govee_bright[address] = bright_byte
+                        self._govee_bright_at[address] = time.monotonic()
                     await self._write_char(client, GOVEE_CHAR_UUID, packet)
                 else:
                     if address not in self.powered:
