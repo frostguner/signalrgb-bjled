@@ -37,6 +37,8 @@ function Start-Bridge {
         -ArgumentList "-u `"$BridgeScript`" --host 0.0.0.0 --hold" `
         -WorkingDirectory $PSScriptRoot `
         -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $PSScriptRoot 'bridge.log') `
+        -RedirectStandardError (Join-Path $PSScriptRoot 'bridge.err.log') `
         -PassThru
 }
 

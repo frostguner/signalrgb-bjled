@@ -72,6 +72,7 @@ class BLEManager:
         self.last_write_ok = {}  # address -> monotonic time of last successful write
         self.powered = set()  # addresses already sent power-on on this connection
         self._govee_dimmed = set()  # legacy, unused (kept for state symmetry)
+        self._govee_bright = {}  # address -> last brightness byte sent
         self._dither_tasks = {}  # address -> asyncio.Task (sub-minimum intensity dithering)
         self.known = {}  # address -> device dict, persisted across restarts
         self._load_known()
@@ -413,6 +414,7 @@ class BLEManager:
         client = self.clients.pop(address, None)
         self.powered.discard(address)
         self._govee_dimmed.discard(address)
+        self._govee_bright.pop(address, None)
         self.last_color.pop(address, None)
         self.last_used.pop(address, None)
         self.last_write_ok.pop(address, None)
@@ -434,6 +436,8 @@ class BLEManager:
             packets = [(CHAR_UUID, CMD_ON if on else CMD_OFF)]
         await self._send_packets(address, packets)
         self._govee_dimmed.discard(address)
+        if not on:
+            self._govee_bright.pop(address, None)
         if on:
             self.powered.add(address)
         else:
@@ -475,6 +479,7 @@ class BLEManager:
                         await self._write_char(client, GOVEE_CHAR_UUID, off)
                     self.powered.discard(address)
                     self._govee_dimmed.discard(address)
+                    self._govee_bright.pop(address, None)
                     govee_power_off = True
                 elif self._kind(address) == "govee":
                     # H6139 legacy format: 33 05 02 R G B 00 <white RGB=0> + pad + XOR.
@@ -495,14 +500,17 @@ class BLEManager:
                         0x05, [0x02, nr, ng, nb, 0x00]
                     )
                     # Brightness byte = level itself (1..254): finer
-                    # low-end steps than compressing into 20..254.
-                    bright = self._govee_packet(
-                        0x04, [max(1, min(254, level))]
-                    )
+                    # low-end steps than compressing into 20..254. Only
+                    # re-send when the level changed (halves write load
+                    # during hue-only animation, keeping sync tighter).
+                    bright_byte = max(1, min(254, level))
+                    bright = self._govee_packet(0x04, [bright_byte])
                     if address not in self.powered:
                         # Wake without the white flash: stage the colour
                         # first (firmware stores it while off), power on,
-                        # then re-apply in case it was ignored while off.
+                        # disable gradient fade (makes it lag behind
+                        # other strips), then re-apply in case it was
+                        # ignored while off.
                         await self._write_char(client, GOVEE_CHAR_UUID, packet)
                         await self._write_char(
                             client,
@@ -510,7 +518,15 @@ class BLEManager:
                             self._govee_packet(0x01, [0x01]),
                         )
                         self.powered.add(address)
-                    await self._write_char(client, GOVEE_CHAR_UUID, bright)
+                        await self._write_char(
+                            client,
+                            GOVEE_CHAR_UUID,
+                            self._govee_packet(0x14, [0x00]),
+                        )
+                        self._govee_bright.pop(address, None)
+                    if self._govee_bright.get(address) != bright_byte:
+                        await self._write_char(client, GOVEE_CHAR_UUID, bright)
+                        self._govee_bright[address] = bright_byte
                     await self._write_char(client, GOVEE_CHAR_UUID, packet)
                 else:
                     if address not in self.powered:

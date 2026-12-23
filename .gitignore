@@ -1,5 +1,7 @@
 bridge/bjled_known.json
 bridge/ignored_devices.json
 bridge/supervisor.log
+bridge/bridge.log
+bridge/bridge.err.log
 __pycache__/
 *.pyc
