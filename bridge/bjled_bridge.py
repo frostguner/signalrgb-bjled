@@ -467,23 +467,15 @@ class BLEManager:
                     # mishandled by this firmware (falls back to a stored
                     # white reference; brightness 0 is ignored), so the
                     # only true black is Power OFF. Repeat: writes are
-                    # unacknowledged. (Level 1 dithers below at 0.5;
-                    # level 2+ is continuous brightness byte = level.)
+                    # unacknowledged. (Level 1+ is continuous
+                    # brightness byte = level; no temporal dithering --
+                    # visible flicker was unacceptable.)
                     off = self._govee_packet(0x01, [0x00])
                     for _ in range(3):
                         await self._write_char(client, GOVEE_CHAR_UUID, off)
                     self.powered.discard(address)
                     self._govee_dimmed.discard(address)
                     govee_power_off = True
-                elif self._kind(address) == "govee" and max(key) == 1:
-                    # Sub-minimum intensity (0.5): dither brightness
-                    # byte 1 at 50% duty via a background task.
-                    level = max(key)
-                    nr, ng, nb = (round(v * 255 / level) for v in key)
-                    self._dither_tasks[address] = asyncio.create_task(
-                        self._dither_loop(address, client, nr, ng, nb)
-                    )
-                    govee_dither = True
                 elif self._kind(address) == "govee":
                     # H6139 legacy format: 33 05 02 R G B 00 <white RGB=0> + pad + XOR.
                     # The white triplet must stay zeroed: with a non-zero
