@@ -551,9 +551,9 @@ class BLEManager:
                     if address not in self.powered:
                         # Wake without the white flash: stage the colour
                         # first (firmware stores it while off), power on,
-                        # disable gradient fade (makes it lag behind
-                        # other strips), then re-apply in case it was
-                        # ignored while off.
+                        # then re-apply in case it was ignored while off.
+                        # (Gradient-off packet removed: suspected of
+                        # cycling the Govee BLE link on this firmware.)
                         await self._write_char(client, GOVEE_CHAR_UUID, packet)
                         await self._write_char(
                             client,
@@ -561,11 +561,6 @@ class BLEManager:
                             self._govee_packet(0x01, [0x01]),
                         )
                         self.powered.add(address)
-                        await self._write_char(
-                            client,
-                            GOVEE_CHAR_UUID,
-                            self._govee_packet(0x14, [0x00]),
-                        )
                         self._govee_bright.pop(address, None)
                         self._govee_bright_at.pop(address, None)
                     # Throttle brightness packets to ~4 Hz: sending one
