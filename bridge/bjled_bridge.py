@@ -436,8 +436,20 @@ class BLEManager:
                     # tail (e.g. FF AE 54 from app captures) an all-zero
                     # RGB ("black"/no signal) falls back to that white
                     # reference and only dims instead of going black.
+                    #
+                    # Intensity: this firmware mostly ignores RGB
+                    # magnitude (hue at stored brightness), so split the
+                    # level out: send the colour normalised to max=255
+                    # plus a brightness packet (33 04 <level>, valid
+                    # range ~0x14..0xFE; 0 is ignored). Low intensities
+                    # then dim via brightness instead of washed-out RGB.
+                    level = max(key)
+                    nr, ng, nb = (round(v * 255 / level) for v in key)
                     packet = self._govee_packet(
-                        0x05, [0x02, r, g, b, 0x00]
+                        0x05, [0x02, nr, ng, nb, 0x00]
+                    )
+                    bright = self._govee_packet(
+                        0x04, [round(20 + (level / 255) * (254 - 20))]
                     )
                     if address not in self.powered:
                         # Wake without the white flash: stage the colour
@@ -450,6 +462,7 @@ class BLEManager:
                             self._govee_packet(0x01, [0x01]),
                         )
                         self.powered.add(address)
+                    await self._write_char(client, GOVEE_CHAR_UUID, bright)
                     await self._write_char(client, GOVEE_CHAR_UUID, packet)
                 else:
                     if address not in self.powered:
