@@ -71,6 +71,7 @@ class BLEManager:
         self._color_gen = {}  # address -> latest colour request generation
         self.last_write_ok = {}  # address -> monotonic time of last successful write
         self.powered = set()  # addresses already sent power-on on this connection
+        self._govee_dimmed = set()  # govee addresses faded to brightness 0 (black without power-cycle)
         self.known = {}  # address -> device dict, persisted across restarts
         self._load_known()
         self.ignored = self._load_ignored()
@@ -374,6 +375,7 @@ class BLEManager:
     async def _drop(self, address):
         client = self.clients.pop(address, None)
         self.powered.discard(address)
+        self._govee_dimmed.discard(address)
         self.last_color.pop(address, None)
         self.last_used.pop(address, None)
         self.last_write_ok.pop(address, None)
@@ -391,6 +393,7 @@ class BLEManager:
         else:
             packets = [(CHAR_UUID, CMD_ON if on else CMD_OFF)]
         await self._send_packets(address, packets)
+        self._govee_dimmed.discard(address)
         if on:
             self.powered.add(address)
         else:
@@ -405,7 +408,7 @@ class BLEManager:
         # wait for the BLE lock, this (now stale) request skips its write.
         gen = self._color_gen.get(address, 0) + 1
         self._color_gen[address] = gen
-        govee_power_off = False
+        govee_dimmed = False
         async with self._lock_for(address):
             if gen != self._color_gen.get(address, 0):
                 return {"superseded": True}
@@ -419,14 +422,23 @@ class BLEManager:
                     # Black/no-signal on Govee BLE: an all-zero (or
                     # near-black, e.g. (0,1,1) from canvas averaging in
                     # BJLED.js) legacy colour packet only dims (firmware
-                    # falls back to a white/reference state), so turn the
-                    # light off for real instead. Repeat: writes are
-                    # unacknowledged. Threshold 2 keeps (0,0,3) nightlight.
-                    off = self._govee_packet(0x01, [0x00])
-                    for _ in range(3):
-                        await self._write_char(client, GOVEE_CHAR_UUID, off)
-                    self.powered.discard(address)
-                    govee_power_off = True
+                    # falls back to a white/reference state). Use
+                    # brightness 0 instead of power off: the light goes
+                    # dark but stays powered, so intensity ramps across
+                    # this threshold never power-cycle (which flashed
+                    # white on wake). Threshold 2 keeps (0,0,3) nightlight.
+                    if address not in self.powered:
+                        await self._write_char(
+                            client,
+                            GOVEE_CHAR_UUID,
+                            self._govee_packet(0x01, [0x01]),
+                        )
+                        self.powered.add(address)
+                    dark = self._govee_packet(0x04, [0x00])
+                    for _ in range(2):
+                        await self._write_char(client, GOVEE_CHAR_UUID, dark)
+                    self._govee_dimmed.add(address)
+                    govee_dimmed = True
                 elif self._kind(address) == "govee":
                     # H6139 legacy format: 33 05 02 R G B 00 <white RGB=0> + pad + XOR
                     if address not in self.powered:
@@ -436,6 +448,15 @@ class BLEManager:
                             self._govee_packet(0x01, [0x01]),
                         )
                         self.powered.add(address)
+                    elif address in self._govee_dimmed:
+                        # Coming back from brightness-0 black: restore
+                        # full brightness before applying the colour.
+                        await self._write_char(
+                            client,
+                            GOVEE_CHAR_UUID,
+                            self._govee_packet(0x04, [0xFE]),
+                        )
+                        self._govee_dimmed.discard(address)
                     # Legacy layout: 33 05 02 R G B <flag> <white RGB>.
                     # The white triplet must stay zeroed: with a non-zero
                     # tail (e.g. FF AE 54 from app captures) an all-zero
@@ -460,7 +481,7 @@ class BLEManager:
             self.last_used[address] = time.monotonic()
             self.last_write_ok[address] = time.monotonic()
             self.last_color[address] = key
-        return {"deduped": False, **({"powerOff": True} if govee_power_off else {})}
+        return {"deduped": False, **({"dimmed": True} if govee_dimmed else {})}
 
     async def disconnect(self, address=None):
         if address:
