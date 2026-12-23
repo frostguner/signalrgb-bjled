@@ -44,6 +44,10 @@ CMD_OFF = bytes.fromhex("69 96 02 01 00")
 # Govee legacy BLE (e.g. H6139): control characteristic, 20-byte packets
 # 0x33 prefix + action + params, zero-padded, XOR checksum in byte 19.
 GOVEE_CHAR_UUID = "00010203-0405-0607-0809-0a0b0c0d2b11"
+# Per-Govee colour/intensity calibration (bridge-side, BJ_LED unaffected):
+# blue renders hot vs BJ_LED teal, and Govee brightness runs high.
+GOVEE_BLUE_SCALE = 0.85
+GOVEE_BRIGHTNESS_SCALE = 0.85  # caps effective brightness at ~85%
 IDLE_DISCONNECT_SECONDS = 120
 # Devices observed in scans before first stored with a kind, by address.
 FALLBACK_KINDS = {
@@ -525,8 +529,9 @@ class BLEManager:
                     # plus a brightness packet (33 04 <level>, valid
                     # range ~0x14..0xFE; 0 is ignored). Low intensities
                     # then dim via brightness instead of washed-out RGB.
-                    level = max(key)
-                    nr, ng, nb = (round(v * 255 / level) for v in key)
+                    corrected = (key[0], key[1], round(key[2] * GOVEE_BLUE_SCALE))
+                    level = max(corrected)
+                    nr, ng, nb = (round(v * 255 / level) for v in corrected)
                     packet = self._govee_packet(
                         0x05, [0x02, nr, ng, nb, 0x00]
                     )
@@ -534,7 +539,7 @@ class BLEManager:
                     # low-end steps than compressing into 20..254. Only
                     # re-send when the level changed (halves write load
                     # during hue-only animation, keeping sync tighter).
-                    bright_byte = max(1, min(254, level))
+                    bright_byte = max(1, min(254, round(level * GOVEE_BRIGHTNESS_SCALE)))
                     bright = self._govee_packet(0x04, [bright_byte])
                     if address not in self.powered:
                         # Wake without the white flash: stage the colour
