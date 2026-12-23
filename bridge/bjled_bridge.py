@@ -51,6 +51,9 @@ FALLBACK_KINDS = {
     "A4:C1:38:58:3E:FC": "govee",
 }
 KNOWN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bjled_known.json")
+# Optional local list of addresses to ignore entirely (e.g. a neighbour's
+# Govee heard in scans): ignored devices are never targeted/connected.
+IGNORED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ignored_devices.json")
 KNOWN_MAX_AGE = 7 * 24 * 3600  # remember a strip for a week without re-hearing it
 
 
@@ -70,13 +73,15 @@ class BLEManager:
         self.powered = set()  # addresses already sent power-on on this connection
         self.known = {}  # address -> device dict, persisted across restarts
         self._load_known()
+        self.ignored = self._load_ignored()
         self.scan_lock = asyncio.Lock()  # one BLE scan at a time, process-wide
         self.ble_devices = {}  # address -> latest BLEDevice object seen
         self.targets = {
             addr
             for addr, entry in self.known.items()
             if str(entry.get("name", "")).upper().startswith(("BJ_LED", "IHOMENT_", "GOVEE_"))
-        } | set(FALLBACK_KINDS)
+            and addr.upper() not in self.ignored
+        } | {a for a in FALLBACK_KINDS if a.upper() not in self.ignored}
         self.hold = False
         self._supervisor_started = False
         self._tune_tasks = set()
@@ -96,6 +101,14 @@ class BLEManager:
         except Exception:
             self.known = {}
 
+    @staticmethod
+    def _load_ignored():
+        try:
+            with open(IGNORED_FILE) as fh:
+                return {str(a).upper() for a in json.load(fh)}
+        except Exception:
+            return set()
+
     def _save_known(self):
         try:
             with open(KNOWN_FILE, "w") as fh:
@@ -107,6 +120,8 @@ class BLEManager:
         now = time.time()
         result = []
         for entry in list(self.known.values()):
+            if str(entry.get("address", "")).upper() in self.ignored:
+                continue
             if now - entry.get("last_seen", 0) < KNOWN_MAX_AGE:
                 result.append({**entry, "cached": True})
         return result
@@ -177,6 +192,8 @@ class BLEManager:
             found = await BleakScanner.discover(timeout=timeout)
         devices = []
         for dev in found:
+            if dev.address.upper() in self.ignored:
+                continue
             name = dev.name or ""
             upper = name.upper()
             if upper.startswith(("BJ_LED", "IHOMENT_", "GOVEE_")):
@@ -213,6 +230,8 @@ class BLEManager:
         queue = asyncio.Queue()
 
         def on_advertisement(device, adv):
+            if device.address.upper() in self.ignored:
+                return
             name = adv.local_name or device.name or ""
             if device.address in self.targets or name.upper().startswith(
                 ("BJ_LED", "IHOMENT_", "GOVEE_")
