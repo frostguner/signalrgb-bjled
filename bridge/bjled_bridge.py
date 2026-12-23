@@ -448,8 +448,10 @@ class BLEManager:
                     packet = self._govee_packet(
                         0x05, [0x02, nr, ng, nb, 0x00]
                     )
+                    # Brightness byte = level itself (1..254): finer
+                    # low-end steps than compressing into 20..254.
                     bright = self._govee_packet(
-                        0x04, [round(20 + (level / 255) * (254 - 20))]
+                        0x04, [max(1, min(254, level))]
                     )
                     if address not in self.powered:
                         # Wake without the white flash: stage the colour
