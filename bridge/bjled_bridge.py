@@ -71,7 +71,8 @@ class BLEManager:
         self._color_gen = {}  # address -> latest colour request generation
         self.last_write_ok = {}  # address -> monotonic time of last successful write
         self.powered = set()  # addresses already sent power-on on this connection
-        self._govee_dimmed = set()  # govee addresses faded to brightness 0 (black without power-cycle)
+        self._govee_dimmed = set()  # legacy, unused (kept for state symmetry)
+        self._dither_tasks = {}  # address -> asyncio.Task (sub-minimum intensity dithering)
         self.known = {}  # address -> device dict, persisted across restarts
         self._load_known()
         self.ignored = self._load_ignored()
@@ -160,6 +161,41 @@ class BLEManager:
             lock = asyncio.Lock()
             self._locks[address] = lock
         return lock
+
+    def _cancel_dither(self, address):
+        task = self._dither_tasks.pop(address, None)
+        if task is not None:
+            task.cancel()
+        return task
+
+    async def _dither_loop(self, address, client, nr, ng, nb):
+        """Sub-minimum intensity: run brightness byte 1 at 50% duty
+        (20 Hz on/off) so perceived intensity is ~0.5 of the minimum
+        continuous level. Cancelled by any newer colour/power command."""
+        color_pkt = self._govee_packet(0x05, [0x02, nr, ng, nb, 0x00])
+        bright1 = self._govee_packet(0x04, [0x01])
+        on_pkt = self._govee_packet(0x01, [0x01])
+        off_pkt = self._govee_packet(0x01, [0x00])
+        try:
+            while True:
+                async with self._lock_for(address):
+                    await self._write_char(client, GOVEE_CHAR_UUID, color_pkt)
+                    await self._write_char(client, GOVEE_CHAR_UUID, on_pkt)
+                    self.powered.add(address)
+                    await self._write_char(client, GOVEE_CHAR_UUID, bright1)
+                    await self._write_char(client, GOVEE_CHAR_UUID, color_pkt)
+                await asyncio.sleep(0.025)
+                async with self._lock_for(address):
+                    await self._write_char(client, GOVEE_CHAR_UUID, off_pkt)
+                    self.powered.discard(address)
+                await asyncio.sleep(0.025)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            if self._dither_tasks.get(address) is asyncio.current_task():
+                self._dither_tasks.pop(address, None)
 
     @staticmethod
     async def _write_char(client, uuid, data):
@@ -373,6 +409,7 @@ class BLEManager:
             print(f"[bridge] {address} connection tuning unavailable: {exc}", flush=True)
 
     async def _drop(self, address):
+        self._cancel_dither(address)
         client = self.clients.pop(address, None)
         self.powered.discard(address)
         self._govee_dimmed.discard(address)
@@ -386,6 +423,9 @@ class BLEManager:
                 pass
 
     async def power(self, address, on):
+        old_dither = self._cancel_dither(address)
+        if old_dither is not None:
+            await asyncio.gather(old_dither, return_exceptions=True)
         if self._kind(address) == "govee":
             data = self._govee_packet(0x01, [0x01 if on else 0x00])
             # No ACK on write-without-response: repeat power packets.
@@ -409,6 +449,10 @@ class BLEManager:
         gen = self._color_gen.get(address, 0) + 1
         self._color_gen[address] = gen
         govee_power_off = False
+        govee_dither = False
+        old_dither = self._cancel_dither(address)
+        if old_dither is not None:
+            await asyncio.gather(old_dither, return_exceptions=True)
         async with self._lock_for(address):
             if gen != self._color_gen.get(address, 0):
                 return {"superseded": True}
@@ -418,18 +462,28 @@ class BLEManager:
             write_started = time.monotonic()
             client = await self._ensure_connected(address)
             try:
-                if self._kind(address) == "govee" and max(key) <= 2:
+                if self._kind(address) == "govee" and max(key) == 0:
                     # Black/no-signal on Govee BLE: near-zero RGB is
                     # mishandled by this firmware (falls back to a stored
                     # white reference; brightness 0 is ignored), so the
                     # only true black is Power OFF. Repeat: writes are
-                    # unacknowledged. Threshold 2 keeps (0,0,3) nightlight.
+                    # unacknowledged. (Level 1 dithers below at 0.5;
+                    # level 2+ is continuous brightness byte = level.)
                     off = self._govee_packet(0x01, [0x00])
                     for _ in range(3):
                         await self._write_char(client, GOVEE_CHAR_UUID, off)
                     self.powered.discard(address)
                     self._govee_dimmed.discard(address)
                     govee_power_off = True
+                elif self._kind(address) == "govee" and max(key) == 1:
+                    # Sub-minimum intensity (0.5): dither brightness
+                    # byte 1 at 50% duty via a background task.
+                    level = max(key)
+                    nr, ng, nb = (round(v * 255 / level) for v in key)
+                    self._dither_tasks[address] = asyncio.create_task(
+                        self._dither_loop(address, client, nr, ng, nb)
+                    )
+                    govee_dither = True
                 elif self._kind(address) == "govee":
                     # H6139 legacy format: 33 05 02 R G B 00 <white RGB=0> + pad + XOR.
                     # The white triplet must stay zeroed: with a non-zero
@@ -481,7 +535,7 @@ class BLEManager:
             self.last_used[address] = time.monotonic()
             self.last_write_ok[address] = time.monotonic()
             self.last_color[address] = key
-        return {"deduped": False, **({"powerOff": True} if govee_power_off else {})}
+        return {"deduped": False, **({"powerOff": True} if govee_power_off else {}), **({"dither": 0.5} if govee_dither else {})}
 
     async def disconnect(self, address=None):
         if address:
